@@ -22,11 +22,11 @@ export class ProviderCallbackSignatureService {
 
   constructor() {
     // Seed initial key for providers
-    this.registerProvider("momo-mtn", 90, 48);
-    this.registerProvider("stellar-anchor", 60, 24);
+    this.registerProvider("momo-mtn", 90, 2);
+    this.registerProvider("stellar-anchor", 60, 1);
   }
 
-  public registerProvider(providerId: string, rotationIntervalDays: number = 90, gracePeriodHours: number = 24): ProviderCallbackConfig {
+  public registerProvider(providerId: string, rotationIntervalDays: number = 90, gracePeriodHours: number = 2): ProviderCallbackConfig {
     const initialKey: SignatureKeyVersion = {
       version: 1,
       secret: crypto.randomBytes(32).toString("hex"),
@@ -48,8 +48,8 @@ export class ProviderCallbackSignatureService {
   }
 
   /**
-   * Rotate signature secret with zero-downtime grace period.
-   * Keeps previous active key in "ROTATING" status during gracePeriodHours.
+   * Rotate signature secret with a short grace period.
+   * Keeps previous active key in "ROTATING" status during gracePeriodHours (capped at 2 hours).
    */
   public rotateSignature(providerId: string): SignatureKeyVersion {
     const config = this.providerConfigs.get(providerId);
@@ -58,7 +58,8 @@ export class ProviderCallbackSignatureService {
     const currentKey = config.keys.find((k) => k.version === config.activeVersion);
     if (currentKey) {
       currentKey.status = "ROTATING";
-      currentKey.expiresAt = new Date(Date.now() + config.gracePeriodHours * 60 * 60 * 1000);
+      const effectiveGraceHours = Math.min(config.gracePeriodHours, 2);
+      currentKey.expiresAt = new Date(Date.now() + effectiveGraceHours * 60 * 60 * 1000);
     }
 
     const nextVersion = config.activeVersion + 1;
