@@ -15,6 +15,48 @@ const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "1h";
 const REFRESH_TOKEN_EXPIRES_IN = process.env.JWT_REFRESH_TOKEN_EXPIRES_IN || "7d";
 const refreshTokenFamilyModel = new RefreshTokenFamilyModel();
 
+/**
+ * Grace period (in seconds) added on top of the refresh token lifetime when
+ * computing a family's `expires_at`.  This allows in-flight rotations to
+ * complete while still bounding how long a family chain can live.
+ */
+const REFRESH_TOKEN_FAMILY_GRACE_PERIOD_SECONDS = Math.max(
+  0,
+  Number(process.env.JWT_REFRESH_TOKEN_FAMILY_GRACE_PERIOD_SECONDS ?? 60 * 60),
+);
+
+/**
+ * Converts a duration string (e.g. "7d", "1h", "30m") or numeric seconds
+ * value into a number of seconds.  Falls back to the provided default when the
+ * value cannot be parsed.
+ */
+function durationToSeconds(value: string | number, fallbackSeconds: number): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const str = String(value).trim();
+  if (/^\d+$/.test(str)) return parseInt(str, 10);
+  const match = /^(\d+)\s*(s|m|h|d|w)$/i.exec(str);
+  if (!match) return fallbackSeconds;
+  const amount = parseInt(match[1], 10);
+  const unit = match[2].toLowerCase();
+  const multipliers: Record<string, number> = {
+    s: 1,
+    m: 60,
+    h: 60 * 60,
+    d: 24 * 60 * 60,
+    w: 7 * 24 * 60 * 60,
+  };
+  return amount * (multipliers[unit] ?? 1);
+}
+
+/**
+ * Computes the absolute expiry (Unix epoch seconds) for a refresh token family.
+ * The family expires after the refresh token lifetime plus a grace period.
+ */
+export function computeRefreshTokenFamilyExpiresAt(nowSeconds: number = Math.floor(Date.now() / 1000)): number {
+  const lifetimeSeconds = durationToSeconds(REFRESH_TOKEN_EXPIRES_IN, 7 * 24 * 60 * 60);
+  return nowSeconds + lifetimeSeconds + REFRESH_TOKEN_FAMILY_GRACE_PERIOD_SECONDS;
+}
+
 export interface JWTImpersonationClaim {
   active: true;
   readOnly: true;
@@ -231,9 +273,36 @@ export async function generateRefreshToken(
     ...session,
   };
   const signingKey = getActiveKey();
-  const token = jwt.sign(payload, signingKey.secret, {
-    expiresIn: REFRESH_TOKEN_EXPIRES_IN,
-    keyid: signingKey.keyId,
-  
+  const token = jwt.sign(
+    payload,
+    signingKey.secret,
+    {
+      expiresIn: REFRESH_TOKEN_EXPIRES_IN,
+      keyid: signingKey.keyId,
+    } as jwt.SignOptions,
+  );
 
-/* … truncated 452 chars — edit only what you need near the top … */
+  // Track the token in its family chain.  The family carries an explicit
+  // `expires_at` so verification can reject expired chains and cleanup can
+  // bound how long old tokens accumulate.
+  const expiresAt = computeRefreshTokenFamilyExpiresAt();
+  await refreshTokenFamilyModel.createOrUpdateFamily(famId, userId, tokenId, parentTokenId, expiresAt);
+
+  return token;
+}
+
+/**
+ * Verifies a refresh token and validates that its family chain has not expired.
+ * Expired families are rejected so an attacker cannot replay an old token to
+ * forge a chain.
+ */
+export async function verifyRefreshToken(token: string): Promise<RefreshTokenPayload> {
+  const decoded = jwt.verify(token, getJwtSecret()) as RefreshTokenPayload;
+
+  const family = await refreshTokenFamilyModel.findUnexpiredFamily(decoded.familyId);
+  if (!family) {
+    throw new Error("Refresh token family not found or expired");
+  }
+
+  return decoded;
+}
