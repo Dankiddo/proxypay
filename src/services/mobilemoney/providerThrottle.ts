@@ -38,7 +38,14 @@ return { granted, wait_ms }
 `;
 
 export type ProviderCall =
-  | { operation: "payment"; provider: string; phoneNumber: string; amount: string }
+  | {
+      operation: "payment";
+      provider: string;
+      phoneNumber: string;
+      amount: string;
+      /** Optional merchant currency forwarded to the provider (Issue #1049). */
+      currency?: string;
+    }
   | { operation: "payout"; provider: string; phoneNumber: string; amount: string }
   | { operation: "batchPayout"; provider: string; items: unknown[] };
 
@@ -249,7 +256,7 @@ function ensureWorker(): void {
       // Load the compiled implementation directly to avoid re-enqueueing this job.
       const { MobileMoneyService: BaseMobileMoneyService } = require("./mobileMoneyService_impl.js");
       const service = new BaseMobileMoneyService();
-      if (call.operation === "payment") return service.initiatePayment(call.provider, call.phoneNumber, call.amount);
+      if (call.operation === "payment") return service.initiatePayment(call.provider, call.phoneNumber, call.amount, call.currency);
       if (call.operation === "payout") return service.sendPayout(call.provider, call.phoneNumber, call.amount);
       return service.sendBatchPayout(call.provider, call.items);
     },
@@ -278,7 +285,7 @@ export async function enqueueProviderCall<T>(
   if (!enabled()) {
     const { MobileMoneyService: BaseMobileMoneyService } = require("./mobileMoneyService_impl.js");
     const service = new BaseMobileMoneyService();
-    if (call.operation === "payment") return service.initiatePayment(call.provider, call.phoneNumber, call.amount) as Promise<T>;
+    if (call.operation === "payment") return service.initiatePayment(call.provider, call.phoneNumber, call.amount, call.currency) as Promise<T>;
     if (call.operation === "payout") return service.sendPayout(call.provider, call.phoneNumber, call.amount) as Promise<T>;
     return service.sendBatchPayout(call.provider, call.items) as Promise<T>;
   }

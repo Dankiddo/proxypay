@@ -32,6 +32,7 @@ export interface MobileMoneyProvider {
     phoneNumber: string,
     amount: string,
     requestId?: string,
+    currency?: string,
   ): Promise<{ success: boolean; data?: unknown; error?: unknown }>;
   sendPayout(
     phoneNumber: string,
@@ -75,11 +76,22 @@ class ThrottledMobileMoneyService extends BaseMobileMoneyService {
     );
   }
 
-  initiatePayment(provider: string, phoneNumber: string, amount: string) {
+  initiatePayment(
+    provider: string,
+    phoneNumber: string,
+    amount: string,
+    currency?: string,
+  ) {
     if (!this.shouldThrottle(provider)) {
-      return super.initiatePayment(provider, phoneNumber, amount);
+      return super.initiatePayment(provider, phoneNumber, amount, currency);
     }
-    return enqueueProviderCall({ operation: "payment", provider, phoneNumber, amount });
+    return enqueueProviderCall({
+      operation: "payment",
+      provider,
+      phoneNumber,
+      amount,
+      currency,
+    });
   }
 
   sendPayout(provider: string, phoneNumber: string, amount: string) {

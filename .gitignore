@@ -95,3 +95,8 @@ pact/logs/
 *~
 .eslintcache
 .stylelintcache
+
+# Security/SBOM tooling artifacts
+sbom/
+scratch/
+.security/sbom-exceptions.local.json
