@@ -1,4 +1,9 @@
 import { env } from './env';
+import {
+  loadDatabaseCredentials,
+  type DatabaseCredentials,
+  type DatabaseAuthMode,
+} from './database-credentials';
 
 /**
  * Database connection budget.
@@ -90,6 +95,106 @@ export function validatePoolBudget(budget: PoolBudget = resolvePoolBudget()): Po
 
 const poolBudget = validatePoolBudget();
 
+/**
+ * Resolved connection settings for a single pool. Credentials are injected at
+ * runtime by the credential loader and are never read directly from
+ * environment variables here.
+ */
+export interface ResolvedConnectionConfig {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  /** Present only for password-based auth; omitted for IAM auth. */
+  password?: string;
+  /** Present only for IAM auth; short-lived token used as the password. */
+  iamAuthToken?: string;
+  ssl: boolean;
+}
+
+export interface ResolvedDatabaseConfig {
+  authMode: DatabaseAuthMode;
+  primary: ResolvedConnectionConfig & {
+    max: number;
+    idleTimeoutMillis: number;
+    connectionTimeoutMillis: number;
+  };
+  write: ResolvedConnectionConfig & {
+    max: number;
+    idleTimeoutMillis: number;
+    connectionTimeoutMillis: number;
+  };
+  replica: ResolvedConnectionConfig & {
+    max: number;
+    idleTimeoutMillis: number;
+    connectionTimeoutMillis: number;
+  };
+  budget: PoolBudget;
+}
+
+function buildConnectionConfig(
+  credentials: DatabaseCredentials,
+): ResolvedConnectionConfig {
+  const base: ResolvedConnectionConfig = {
+    host: credentials.host,
+    port: credentials.port,
+    database: credentials.database,
+    user: credentials.user,
+    ssl: credentials.ssl,
+  };
+
+  if (credentials.authMode === 'iam') {
+    if (!credentials.iamAuthToken) {
+      throw new Error('IAM auth selected but no auth token was generated.');
+    }
+    base.iamAuthToken = credentials.iamAuthToken;
+  } else {
+    if (!credentials.password) {
+      throw new Error('Password auth selected but no password was resolved.');
+    }
+    base.password = credentials.password;
+  }
+
+  return base;
+}
+
+/**
+ * Resolve database configuration asynchronously at startup. Credentials are
+ * fetched from the configured secret manager or generated via IAM auth, so no
+ * static password is ever read from the environment.
+ */
+export async function resolveDatabaseConfig(): Promise<ResolvedDatabaseConfig> {
+  const credentials = await loadDatabaseCredentials();
+  const connection = buildConnectionConfig(credentials);
+
+  return {
+    authMode: credentials.authMode,
+    primary: {
+      ...connection,
+      max: poolBudget.primaryMax,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 5_000,
+    },
+    write: {
+      ...connection,
+      max: poolBudget.writeMax,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 5_000,
+    },
+    replica: {
+      ...connection,
+      max: poolBudget.primaryMax,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 5_000,
+    },
+    budget: poolBudget,
+  };
+}
+
+/**
+ * Non-sensitive pool configuration. Safe to log or serialize; contains no
+ * credentials. Use `resolveDatabaseConfig()` to obtain connection settings.
+ */
 export const databaseConfig = {
   primary: {
     max: poolBudget.primaryMax,

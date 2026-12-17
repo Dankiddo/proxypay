@@ -16,9 +16,83 @@ import {
 } from "../utils/metrics";
 import { IS_SANDBOX, SANDBOX_DATABASE_URL, DATABASE_URL } from "./env";
 import { markReplicaHealthy, markReplicaUnhealthy } from "../middleware/readReplicaRouting";
+import {
+  loadDatabaseCredentials,
+  refreshDatabaseCredentials,
+  resolveConnectionConfig,
+  redactConnectionString,
+  redactSecrets,
+  type DatabaseCredentials,
+} from "./databaseCredentials";
 
 const DR_DATABASE_URL = process.env.DR_DATABASE_URL;
 const isDRMode = (): boolean => !!DR_DATABASE_URL;
+
+// ─── Runtime credential loading (#1081) ───────────────────────────────────────
+// Database credentials are no longer read directly from environment variables.
+// They are resolved at runtime from a secret manager (or generated via IAM auth)
+// and refreshed on rotation. Connection strings/passwords are never logged.
+
+let currentCredentials: DatabaseCredentials | null = null;
+let credentialsRefreshTimer: NodeJS.Timeout | null = null;
+
+function getCredentials(): DatabaseCredentials {
+  if (!currentCredentials) {
+    currentCredentials = loadDatabaseCredentials();
+  }
+  return currentCredentials;
+}
+
+/**
+ * Refresh credentials (e.g. after rotation or IAM token expiry) and rebuild
+ * pool connection options. Safe to call repeatedly.
+ */
+export async function refreshDatabaseConnectionCredentials(): Promise<void> {
+  const refreshed = await refreshDatabaseCredentials();
+  currentCredentials = refreshed;
+  applyCredentialsToPools(refreshed);
+}
+
+function startCredentialRefreshMonitor(): void {
+  if (credentialsRefreshTimer) return;
+  const intervalMs = Number(process.env.DB_CREDENTIAL_REFRESH_INTERVAL_MS);
+  const effectiveInterval =
+    Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : 10 * 60 * 1000;
+  credentialsRefreshTimer = setInterval(() => {
+    void refreshDatabaseConnectionCredentials().catch((err) => {
+      console.warn(
+        "[db-credentials] Failed to refresh database credentials:",
+        redactSecrets(err instanceof Error ? err.message : String(err)),
+      );
+    });
+  }, effectiveInterval);
+  if (typeof credentialsRefreshTimer.unref === "function") {
+    credentialsRefreshTimer.unref();
+  }
+}
+
+function buildPoolConfig(
+  credentials: DatabaseCredentials,
+  overrides: {
+    max: number;
+    idleTimeoutMillis: number;
+    connectionTimeoutMillis: number;
+  },
+): Record<string, unknown> {
+  const resolved = resolveConnectionConfig(credentials, {
+    sandbox: IS_SANDBOX,
+    sandboxUrl: SANDBOX_DATABASE_URL,
+    fallbackUrl: DATABASE_URL,
+    drUrl: DR_DATABASE_URL,
+  });
+  return {
+    ...resolved,
+    ...overrides,
+    statement_timeout: statementTimeoutMs,
+    ssl: productionSsl,
+  };
+}
+=======
 
 // Expose DR mode as a Prometheus gauge so dashboards/alerting can react to
 // failover without parsing logs. 1 = failover active, 0 = standby/normal.
@@ -275,14 +349,13 @@ const DB_POOL_MONITOR_INTERVAL_MS = readPoolNumber(
  * This significantly reduces the number of direct connections to Postgres
  * (INSERT, UPDATE, DELETE) and read operations when no replica is available.
  */
-export const pool = new Pool({
-  connectionString: IS_SANDBOX ? (SANDBOX_DATABASE_URL || DATABASE_URL) : DATABASE_URL,
-  max: DB_POOL_MAX,
-  idleTimeoutMillis: DB_POOL_IDLE_TIMEOUT_MS,
-  connectionTimeoutMillis: DB_POOL_CONNECTION_TIMEOUT_MS,
-  statement_timeout: statementTimeoutMs,
-  ssl: productionSsl,
-});
+export const pool = new Pool(
+  buildPoolConfig(getCredentials(), {
+    max: DB_POOL_MAX,
+    idleTimeoutMillis: DB_POOL_IDLE_TIMEOUT_MS,
+    connectionTimeoutMillis: DB_POOL_CONNECTION_TIMEOUT_MS,
+  }) as any,
+);
 
 // Wrap query for slow-query logging while preserving Pool typings.
 const originalPoolQuery = pool.query.bind(pool);
@@ -361,14 +434,13 @@ const originalPoolQuery = pool.query.bind(pool);
  * This separate pool allows independent tuning of write-heavy workloads and
  * prevents read operations from exhausting write connections.
  */
-export const writePool = new Pool({
-  connectionString: IS_SANDBOX ? (SANDBOX_DATABASE_URL || DATABASE_URL) : DATABASE_URL,
-  max: DB_WRITE_POOL_MAX,
-  idleTimeoutMillis: DB_WRITE_POOL_IDLE_TIMEOUT_MS,
-  connectionTimeoutMillis: DB_WRITE_POOL_CONNECTION_TIMEOUT_MS,
-  statement_timeout: statementTimeoutMs,
-  ssl: productionSsl,
-});
+export const writePool = new Pool(
+  buildPoolConfig(getCredentials(), {
+    max: DB_WRITE_POOL_MAX,
+    idleTimeoutMillis: DB_WRITE_POOL_IDLE_TIMEOUT_MS,
+    connectionTimeoutMillis: DB_WRITE_POOL_CONNECTION_TIMEOUT_MS,
+  }) as any,
+);
 
 /**
  * Read replica connection pool – handles SELECT queries to take load off the
@@ -377,9 +449,15 @@ export const writePool = new Pool({
  * Multiple replica URLs can be provided as a comma-separated list in
  * READ_REPLICA_URL. The pool load-balances across all replicas via round-robin.
  */
-const replicaUrls: string[] = process.env.READ_REPLICA_URL
-  ? process.env.READ_REPLICA_URL.split(",").map((url) => url.trim())
-  : [];
+const replicaUrls: string[] = (() => {
+  const creds = getCredentials();
+  const raw = creds.replicaUrls?.length
+    ? creds.replicaUrls
+    : process.env.READ_REPLICA_URL
+      ? process.env.READ_REPLICA_URL.split(",").map((url) => url.trim())
+      : [];
+  return raw.filter(Boolean);
+})();
 
 const REPLICA_SYNC_LAG_THRESHOLD_SECONDS = (() => {
   const threshold = parseFloat(process.env.REPLICA_SYNC_LAG_THRESHOLD_SECONDS || "5");
@@ -416,6 +494,37 @@ const replicaPools: Pool[] = replicaUrls.map(
       ssl: productionSsl,
     }),
 );
+
+/**
+ * Apply refreshed credentials to existing pools. Pools are recreated lazily
+ * by updating their options so new connections pick up rotated secrets.
+ */
+function applyCredentialsToPools(credentials: DatabaseCredentials): void {
+  const primaryConfig = buildPoolConfig(credentials, {
+    max: DB_POOL_MAX,
+    idleTimeoutMillis: DB_POOL_IDLE_TIMEOUT_MS,
+    connectionTimeoutMillis: DB_POOL_CONNECTION_TIMEOUT_MS,
+  });
+  const writeConfig = buildPoolConfig(credentials, {
+    max: DB_WRITE_POOL_MAX,
+    idleTimeoutMillis: DB_WRITE_POOL_IDLE_TIMEOUT_MS,
+    connectionTimeoutMillis: DB_WRITE_POOL_CONNECTION_TIMEOUT_MS,
+  });
+
+  (pool as any).options = { ...(pool as any).options, ...primaryConfig };
+  (writePool as any).options = { ...(writePool as any).options, ...writeConfig };
+
+  replicaPools.forEach((replicaPool, idx) => {
+    const url = credentials.replicaUrls?.[idx] ?? replicaUrls[idx];
+    if (!url) return;
+    (replicaPool as any).options = {
+      ...(replicaPool as any).options,
+      connectionString: url,
+    };
+  });
+}
+
+startCredentialRefreshMonitor();
 
 // Track which replica to use next for round-robin load balancing
 let replicaIndex = 0;
@@ -461,7 +570,10 @@ async function refreshReplicaStatus(idx: number): Promise<void> {
     healthy = false;
     lagSeconds = null;
     markReplicaUnhealthy(url, error instanceof Error ? error.message : String(error));
-    console.warn(`Replica health check failed for ${url}:`, error);
+    console.warn(
+      `Replica health check failed for ${redactConnectionString(url)}:`,
+      redactSecrets(error instanceof Error ? error.message : String(error)),
+    );
   } finally {
     client?.release();
   }
@@ -629,8 +741,17 @@ export async function getPgBouncerStats(): Promise<{
 }> {
   try {
     // Query PgBouncer stats database (special admin database)
+    const pgbouncerUrl = getCredentials().pgbouncerAdminUrl;
+    if (!pgbouncerUrl) {
+      return {
+        activeConnections: 0,
+        idleConnections: 0,
+        totalConnections: 0,
+        clientConnections: 0,
+      };
+    }
     const pgbouncerPool = new Pool({
-      connectionString: process.env.PGBOUNCER_ADMIN_URL || "postgresql://user:password@localhost:6432/pgbouncer",
+      connectionString: pgbouncerUrl,
     });
 
     const result = await pgbouncerPool.query(
@@ -647,7 +768,10 @@ export async function getPgBouncerStats(): Promise<{
       clientConnections: (parseInt(row.cl_active || 0) + parseInt(row.cl_idle || 0)),
     };
   } catch (err) {
-    console.warn("Failed to get PgBouncer stats:", err);
+    console.warn(
+      "Failed to get PgBouncer stats:",
+      redactSecrets(err instanceof Error ? err.message : String(err)),
+    );
     return {
       activeConnections: 0,
       idleConnections: 0,
@@ -737,7 +861,7 @@ export async function getPoolStats(): Promise<{
   return {
     primary: {
       mode: isDRMode() ? "failover" : "normal",
-      url: DR_DATABASE_URL || process.env.DATABASE_URL || "",
+      url: redactConnectionString(DR_DATABASE_URL || DATABASE_URL || ""),
       description: isDRMode()
         ? "Running in DR failover mode - writes redirected to promoted replica"
         : "Primary database - all critical writes",
@@ -956,7 +1080,7 @@ export async function recoverDatabasePoolOnTimeout(err: any, poolInstance: Pool 
   isRecoveringPool = true;
   console.warn("[db-recovery] Detected connection timeout. Initiating connection pool reset...", {
     errorCode: err.code,
-    errorMessage: err.message,
+    errorMessage: redactSecrets(err.message),
   });
 
   try {
@@ -968,7 +1092,10 @@ export async function recoverDatabasePoolOnTimeout(err: any, poolInstance: Pool 
     console.info("[db-recovery] Pool recovered successfully on probe query");
     return true;
   } catch (probeErr: any) {
-    console.error("[db-recovery] Pool probe failed. Purging idle connections...", probeErr.message);
+    console.error(
+      "[db-recovery] Pool probe failed. Purging idle connections...",
+      redactSecrets(probeErr.message),
+    );
     return false;
   } finally {
     isRecoveringPool = false;

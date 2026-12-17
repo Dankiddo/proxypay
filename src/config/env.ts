@@ -127,19 +127,16 @@ export const env = cleanEnv(process.env, {
     desc: "Master key for per-user HKDF key derivation. Must be a high-entropy secret in production. Never log or expose this value.",
   }),
   REFRESH_TOKEN_EXPIRES_IN: str({
-    default: process.env.REFRESH_TOKEN_EXPIRES_IN,
     desc: "REFRESH_TOKEN_EXPIRES_IN needs to be set in environment file",
+    example: "7d",
   }),
   REFRESH_TOKEN_SECRET: str({
-    default: process.env.REFRESH_TOKEN_SECRET,
     desc: "REFRESH_TOKEN_SECRET needs to be set in environment file",
   }),
   REFRESH_TOKEN_ISSUER: str({
-    default: process.env.REFRESH_TOKEN_ISSUER,
     desc: "REFRESH_TOKEN_ISSUER needs to be set in environment file",
   }),
   REFRESH_TOKEN_AUDIENCE: str({
-    default: process.env.REFRESH_TOKEN_AUDIENCE,
     desc: "REFRESH_TOKEN_AUDIENCE needs to be set in environment file",
   }),
   PAGERDUTY_INTEGRATION_KEY: str({
@@ -251,6 +248,32 @@ export const env = cleanEnv(process.env, {
   }),
 });
 
+/**
+ * Validates the environment configuration at startup.
+ * Collects all missing/invalid variables and exits the process with a clear
+ * error message listing them, so the server never boots with a broken config.
+ */
+export function validateEnv(): typeof env {
+  const errors: string[] = [];
+
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined || value === null || value === "") {
+      errors.push(key);
+    }
+  }
+
+  if (errors.length > 0) {
+    console.error(
+      `[env] Startup validation failed. Missing or invalid environment variables:\n` +
+        errors.map((key) => `  - ${key}`).join("\n") +
+        `\nPlease set these variables in your environment (or .env file) and restart.`
+    );
+    process.exit(1);
+  }
+
+  return env;
+}
+
 // Re-export specific values for convenience
 export const {
   DATABASE_URL,
@@ -303,3 +326,6 @@ export const {
   DB_REPLICA_POOL_CONNECTION_TIMEOUT_MS,
   DB_POOL_MONITOR_INTERVAL_MS,
 } = env;
+
+// Validate required environment variables immediately at module load (startup).
+validateEnv();
