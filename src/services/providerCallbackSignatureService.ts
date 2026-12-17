@@ -101,6 +101,11 @@ export class ProviderCallbackSignatureService {
     const config = this.providerConfigs.get(providerId);
     if (!config) return false;
 
+    if (!signature || typeof signature !== "string") {
+      logger.warn(`[SignatureRotation] Missing callback signature for provider ${providerId}`);
+      return false;
+    }
+
     const now = new Date();
     // Candidates are either the hinted version or any ACTIVE/ROTATING key that hasn't expired
     const candidateKeys = config.keys.filter((k) => {
@@ -108,14 +113,51 @@ export class ProviderCallbackSignatureService {
       return (k.status === "ACTIVE" || k.status === "ROTATING") && k.expiresAt > now;
     });
 
+    const providedBuffer = Buffer.from(signature, "hex");
+
     for (const key of candidateKeys) {
       const hmac = crypto.createHmac("sha256", key.secret);
       hmac.update(payload);
       const expected = hmac.digest("hex");
+      const expectedBuffer = Buffer.from(expected, "hex");
 
-      if (crypto.timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex"))) {
+      if (providedBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(providedBuffer, expectedBuffer)) {
         return true;
       }
+    }
+
+    logger.warn(`[SignatureRotation] Callback signature verification failed for provider ${providerId}`);
+    return false;
+  }
+
+  /**
+   * Verify a provider callback request against the active key version.
+   * Returns true only when the signature is present and valid for the active key.
+   */
+  public verifyActiveCallback(providerId: string, payload: string, signature: string): boolean {
+    const config = this.providerConfigs.get(providerId);
+    if (!config) return false;
+
+    if (!signature || typeof signature !== "string") {
+      logger.warn(`[SignatureRotation] Missing callback signature for provider ${providerId}`);
+      return false;
+    }
+
+    const activeKey = config.keys.find((k) => k.version === config.activeVersion);
+    if (!activeKey || activeKey.status !== "ACTIVE" || activeKey.expiresAt <= new Date()) {
+      logger.warn(`[SignatureRotation] No active signature key for provider ${providerId}`);
+      return false;
+    }
+
+    const hmac = crypto.createHmac("sha256", activeKey.secret);
+    hmac.update(payload);
+    const expected = hmac.digest("hex");
+
+    const providedBuffer = Buffer.from(signature, "hex");
+    const expectedBuffer = Buffer.from(expected, "hex");
+
+    if (providedBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(providedBuffer, expectedBuffer)) {
+      return true;
     }
 
     logger.warn(`[SignatureRotation] Callback signature verification failed for provider ${providerId}`);
