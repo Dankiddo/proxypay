@@ -207,6 +207,8 @@ export class TravelRuleService {
       whereClauses.push("exported_at IS NULL");
     }
 
+    // eslint-disable-next-line security/no-sql-interpolation
+    // whereClauses contains only static fragments; values are parameterized.
     const selectResult = await pool.query(
       `SELECT * FROM travel_rule_records
        WHERE ${whereClauses.join(" AND ")}
