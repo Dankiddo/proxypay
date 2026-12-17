@@ -95,3 +95,13 @@ pact/logs/
 *~
 .eslintcache
 .stylelintcache
+
+# CI-generated SBOM output (sbom job writes sbom/*.cdx.json)
+sbom/
+
+# Local agent/tool scratch dirs
+.kilo/
+scratch/
+
+# Local generated CLI/SDK stubs not part of the source tree
+cli/dist/
