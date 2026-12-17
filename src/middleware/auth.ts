@@ -22,6 +22,65 @@ export interface AuthRequest extends Request {
 }
 
 const SAFE_IMPERSONATION_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const SAFE_CSRF_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const CSRF_SESSION_PREFIX = "csrf:session:";
+
+function isBrowserContext(req: Request): boolean {
+  const userAgent = req.get("user-agent") ?? "";
+  return userAgent.includes("Mozilla");
+}
+
+async function validateCsrfToken(req: Request, res: Response): Promise<boolean> {
+  if (SAFE_CSRF_METHODS.has(req.method.toUpperCase())) {
+    return true;
+  }
+
+  if (!isBrowserContext(req)) {
+    return true;
+  }
+
+  const csrfToken = req.header("X-CSRF-Token");
+  if (!csrfToken) {
+    res.status(403).json({
+      error: "Forbidden",
+      message: "Missing CSRF token",
+    });
+    return false;
+  }
+
+  const sessionId =
+    req.header("X-Session-ID") ??
+    (req as any).sessionID ??
+    (req as any).session?.id;
+
+  if (!sessionId) {
+    res.status(403).json({
+      error: "Forbidden",
+      message: "Missing session for CSRF validation",
+    });
+    return false;
+  }
+
+  try {
+    const expected = await redisClient.get(`${CSRF_SESSION_PREFIX}${sessionId}`);
+    if (!expected || expected !== csrfToken) {
+      res.status(403).json({
+        error: "Forbidden",
+        message: "Invalid CSRF token",
+      });
+      return false;
+    }
+  } catch (err) {
+    console.error("[CSRF] session lookup failed:", err);
+    res.status(403).json({
+      error: "Forbidden",
+      message: "Unable to validate CSRF token",
+    });
+    return false;
+  }
+
+  return true;
+}
 
 function logImpersonationEvent(
   event: "IMPERSONATION_MUTATION_BLOCKED",
@@ -85,6 +144,10 @@ export const requireAuth = async (
   res: Response,
   next: NextFunction,
 ) => {
+  if (!(await validateCsrfToken(req, res))) {
+    return;
+  }
+
   const apiKey = req.header("X-API-Key");
 
   if (apiKey) {
@@ -257,6 +320,10 @@ export async function authenticateToken(
   res: Response,
   next: NextFunction,
 ): Promise<void> {
+  if (!(await validateCsrfToken(req, res))) {
+    return;
+  }
+
   const authHeader = req.headers.authorization;
   const token = authHeader && authHeader.split(" ")[1]; // Bearer TOKEN
 
@@ -273,11 +340,4 @@ export async function authenticateToken(
       token,
       createSessionBinding(req.header("X-Device-ID"), req.get("user-agent")),
     );
-    if (rejectMutationDuringImpersonation(req, res, decoded)) {
-      return;
-    }
-
-    // IP Geofencing validation
-    const geoAccess = await e
-
-/* … truncated 1926 chars — edit only what you need near the top … */
+    if (reje
