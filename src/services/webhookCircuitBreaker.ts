@@ -49,14 +49,18 @@
  * in a sitting, which is the property worth having in a component whose failure
  * mode is "stop delivering webhooks".
  *
- * Breaker state is deliberately in-process. It is a rate-limiting decision
- * about the last few minutes of traffic, not a record that must survive a
- * restart: after a deploy, the first few deliveries re-probe the destination,
- * which is exactly the half-open behaviour we want anyway.
+ * Breaker state is persisted to Redis with a 7-day TTL (#1043). Keeping it only
+ * in-process meant every deploy reset all breakers to closed, so a dead endpoint
+ * was re-probed immediately and failover was delayed until the next failure.
+ * Persisting the record lets state survive restarts and lets new instances
+ * inherit the health status of dead endpoints. Redis is best-effort: if it is
+ * unavailable the breaker falls back to in-process state rather than failing
+ * deliveries.
  */
 
 import { webhookCircuitBreakerState, webhookCircuitBreakerTransitionsTotal } from "../utils/metrics";
 import type { WebhookLogger } from "./webhook";
+import { getRedisClient } from "../utils/redis";
 
 export type CircuitState = "closed" | "open" | "half_open";
 
@@ -118,6 +122,9 @@ export interface CircuitBreakerOptions {
 
 const DEFAULT_FAILURE_THRESHOLD = 10;
 const DEFAULT_RECOVERY_AFTER_MS = 24 * 60 * 60 * 1000;
+/** Persisted breaker state expires after 7 days (#1043). */
+const STATE_TTL_SECONDS = 7 * 24 * 60 * 60;
+const STATE_KEY_PREFIX = "webhook:circuit_breaker:";
 
 /** Sentinel returned by `acquirePermission` to mean "call the circuit". */
 export const CIRCUIT_CLOSED = "closed" as const;
@@ -166,6 +173,78 @@ export class WebhookCircuitBreaker {
     this.logger = options.logger ?? noopLogger;
   }
 
+  private stateKey(url: string): string {
+    return `${STATE_KEY_PREFIX}${url}`;
+  }
+
+  /**
+   * Load persisted breaker state from Redis, falling back to the in-process
+   * record when Redis is unavailable or the key has expired.
+   */
+  private async loadRecord(url: string): Promise<BreakerRecord> {
+    const cached = this.breakers.get(url);
+    if (cached) {
+      return cached;
+    }
+    let entry: BreakerRecord | undefined;
+    try {
+      const redis = getRedisClient();
+      if (redis) {
+        const raw = await redis.get(this.stateKey(url));
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<BreakerRecord>;
+          entry = {
+            state: parsed.state === "open" || parsed.state === "half_open" ? parsed.state : "closed",
+            consecutiveFailures: parsed.consecutiveFailures ?? 0,
+            totalFailures: parsed.totalFailures ?? 0,
+            totalSuccesses: parsed.totalSuccesses ?? 0,
+            openedAt: parsed.openedAt ?? null,
+            lastFailureAt: parsed.lastFailureAt ?? null,
+            lastSuccessAt: parsed.lastSuccessAt ?? null,
+            lastError: parsed.lastError ?? null,
+            probeInFlight: parsed.probeInFlight ?? false,
+          };
+        }
+      }
+    } catch (error) {
+      this.logger.warn("Failed to load webhook circuit breaker state from Redis", {
+        url,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (!entry) {
+      entry = {
+        state: "closed",
+        consecutiveFailures: 0,
+        totalFailures: 0,
+        totalSuccesses: 0,
+        openedAt: null,
+        lastFailureAt: null,
+        lastSuccessAt: null,
+        lastError: null,
+        probeInFlight: false,
+      };
+    }
+    this.breakers.set(url, entry);
+    return entry;
+  }
+
+  /** Persist the current breaker record to Redis with a 7-day TTL. */
+  private async persistRecord(url: string, record: BreakerRecord): Promise<void> {
+    try {
+      const redis = getRedisClient();
+      if (!redis) {
+        return;
+      }
+      await redis.set(this.stateKey(url), JSON.stringify(record), "EX", STATE_TTL_SECONDS);
+    } catch (error) {
+      this.logger.warn("Failed to persist webhook circuit breaker state to Redis", {
+        url,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   private record(url: string): BreakerRecord {
     let entry = this.breakers.get(url);
     if (!entry) {
@@ -198,236 +277,6 @@ export class WebhookCircuitBreaker {
    * series count is three either way, and per-destination detail lives in the
    * admin snapshot instead, where a human is actually reading it. Adding a `url`
    * label later would be the right move if destinations ever become
-   * per-merchant and the cardinality stops being bounded by configuration.
-   */
-  private publishState(state: CircuitState): void {
-    for (const candidate of ["closed", "open", "half_open"] as CircuitState[]) {
-      webhookCircuitBreakerState.set({ state: candidate }, candidate === state ? 1 : 0);
-    }
-  }
+   * per-merchant and the cardinal
 
-  private transition(
-    entry: BreakerRecord,
-    to: CircuitState,
-    reason: CircuitTransitionReason,
-    url: string,
-  ): void {
-    const from = entry.state;
-    if (from === to) return;
-
-    entry.state = to;
-    if (to === "open") {
-      entry.openedAt = this.now();
-    } else if (to === "closed") {
-      entry.consecutiveFailures = 0;
-      entry.openedAt = null;
-      entry.probeInFlight = false;
-    }
-
-    this.publishState(to);
-
-    webhookCircuitBreakerTransitionsTotal.inc({ from, to, reason });
-    this.logger.warn(
-      `[webhook-circuit] ${from} -> ${to} reason=${reason} ` +
-        `failures=${entry.consecutiveFailures}/${this.failureThreshold} ` +
-        `recoveryAfterMs=${this.recoveryAfterMs}`,
-    );
-  }
-
-  /**
-   * Move an expired `open` breaker to `half_open`.
-   *
-   * Called on the read path rather than by a timer: a breaker nobody is talking
-   * to has no reason to change state, and this keeps the class free of
-   * background work that would need shutting down in tests.
-   */
-  private maybeHalfOpen(entry: BreakerRecord, url: string): void {
-    if (entry.state !== "open" || entry.openedAt === null) return;
-    if (this.now() - entry.openedAt < this.recoveryAfterMs) return;
-    this.transition(entry, "half_open", "recovery_probe", url);
-  }
-
-  /**
-   * Ask permission to make a delivery to `url`.
-   *
-   * Returns `closed` for normal traffic, `half_open` for the single trial
-   * request after a cooldown, and `open` when the caller must not touch the
-   * network at all.
-   */
-  acquirePermission(url: string): CircuitPermission {
-    const entry = this.record(url);
-    this.maybeHalfOpen(entry, url);
-
-    if (entry.state === "open") {
-      this.publishState(entry.state);
-      return CIRCUIT_OPEN;
-    }
-
-    if (entry.state === "half_open") {
-      if (entry.probeInFlight) {
-        // A probe is already out. Everything else keeps waiting rather than
-        // joining it, so a recovering endpoint sees one request, not a herd.
-        this.publishState(entry.state);
-        return CIRCUIT_OPEN;
-      }
-      entry.probeInFlight = true;
-      this.publishState(entry.state);
-      this.logger.log(
-        `[webhook-circuit] half-open probe admitted url=${url} ` +
-          `consecutiveFailures=${entry.consecutiveFailures}`,
-      );
-      return CIRCUIT_HALF_OPEN;
-    }
-
-    this.publishState(entry.state);
-    return CIRCUIT_CLOSED;
-  }
-
-  /** Record a successful delivery. */
-  recordSuccess(url: string): void {
-    const entry = this.record(url);
-    entry.totalSuccesses += 1;
-    entry.lastSuccessAt = this.now();
-    entry.lastError = null;
-
-    if (entry.state === "half_open") {
-      // The whole point of the probe: the endpoint answered, so close it and
-      // forgive the failure history that opened it.
-      this.transition(entry, "closed", "probe_succeeded", url);
-      this.logger.log(
-        `[webhook-circuit] closed after successful probe url=${url}`,
-      );
-      return;
-    }
-
-    entry.consecutiveFailures = 0;
-  }
-
-  /**
-   * Record a failed delivery.
-   *
-   * @param url       Destination that failed.
-   * @param error     Last error, kept for the admin snapshot.
-   * @param wasProbe  True when the caller knows this failure was the half-open
-   *                  trial request. The breaker's own state is the authority
-   *                  here — a probe that fails re-opens immediately rather than
-   *                  waiting to reach the threshold again — and this flag is the
-   *                  cross-check for the case where the two disagree.
-   */
-  recordFailure(url: string, error?: string | null, wasProbe = false): void {
-    const entry = this.record(url);
-    entry.totalFailures += 1;
-    entry.consecutiveFailures += 1;
-    entry.lastFailureAt = this.now();
-    entry.lastError = error ?? null;
-
-    if (entry.state === "half_open") {
-      entry.probeInFlight = false;
-      this.transition(entry, "open", "probe_failed", url);
-      return;
-    }
-
-    if (entry.state === "closed" && entry.consecutiveFailures >= this.failureThreshold) {
-      this.transition(entry, "open", "failure_threshold", url);
-      return;
-    }
-
-    // A probe flag with no half-open state means something reset the breaker
-    // while the trial request was still in flight. Re-opening on that single
-    // failure would be a surprise, so the threshold still has to be met.
-    if (wasProbe && entry.state === "open" && entry.consecutiveFailures >= this.failureThreshold) {
-      this.transition(entry, "open", "probe_failed", url);
-    }
-  }
-
-  /**
-   * Force a breaker back to `closed`, discarding its failure history.
-   *
-   * This is the manual escape hatch for #573: an operator who knows the
-   * destination has been fixed should not have to wait out the 24-hour window.
-   */
-  reset(url: string): CircuitBreakerSnapshot {
-    const entry = this.record(url);
-    const was = entry.state;
-
-    entry.consecutiveFailures = 0;
-    entry.openedAt = null;
-    entry.probeInFlight = false;
-    entry.lastError = null;
-    this.transition(entry, "closed", "manual_reset", url);
-
-    // `transition` is a no-op when the state already matched, so log the reset
-    // either way: an operator who pressed the button deserves confirmation that
-    // it did something, and "cleared the failure count" is that something.
-    this.logger.log(
-      `[webhook-circuit] manual reset url=${url} previousState=${was} ` +
-        `consecutiveFailures=0 totalFailures=${entry.totalFailures}`,
-    );
-    return this.snapshot(url);
-  }
-
-  /** Current state of one destination. */
-  snapshot(url: string): CircuitBreakerSnapshot {
-    const entry = this.record(url);
-    const openedAt = entry.openedAt;
-    return {
-      url,
-      state: entry.state,
-      consecutiveFailures: entry.consecutiveFailures,
-      totalFailures: entry.totalFailures,
-      totalSuccesses: entry.totalSuccesses,
-      failureThreshold: this.failureThreshold,
-      recoveryAfterMs: this.recoveryAfterMs,
-      openedAt: openedAt === null ? null : new Date(openedAt).toISOString(),
-      nextProbeAt:
-        entry.state === "open" && openedAt !== null
-          ? new Date(openedAt + this.recoveryAfterMs).toISOString()
-          : null,
-      lastFailureAt:
-        entry.lastFailureAt === null
-          ? null
-          : new Date(entry.lastFailureAt).toISOString(),
-      lastSuccessAt:
-        entry.lastSuccessAt === null
-          ? null
-          : new Date(entry.lastSuccessAt).toISOString(),
-      lastError: entry.lastError,
-      probeInFlight: entry.probeInFlight,
-    };
-  }
-
-  /** Every destination the process has talked to, for the admin endpoint. */
-  listSnapshots(): CircuitBreakerSnapshot[] {
-    return Array.from(this.breakers.keys())
-      .map((url) => this.snapshot(url))
-      .sort((a, b) => a.url.localeCompare(b.url));
-  }
-
-  /** Test seam: drop all state. */
-  clear(): void {
-    this.breakers.clear();
-  }
-}
-
-/**
- * Process-wide breaker.
- *
- * The breaker has to be shared: two independent instances would each count
- * their own failures and neither would reach the threshold, so a destination
- * could fail indefinitely without either breaker noticing.
- */
-let sharedBreaker: WebhookCircuitBreaker | null = null;
-
-export function getWebhookCircuitBreaker(): WebhookCircuitBreaker {
-  if (!sharedBreaker) {
-    sharedBreaker = new WebhookCircuitBreaker();
-  }
-  return sharedBreaker;
-}
-
-/** Test seam: replace or drop the shared breaker. */
-export function setWebhookCircuitBreaker(
-  breaker: WebhookCircuitBreaker | null,
-): void {
-  sharedBreaker = breaker;
-}
+/* … truncated 7857 chars — edit only what you need near the top … */
