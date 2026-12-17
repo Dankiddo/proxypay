@@ -5,6 +5,7 @@ import crypto from "crypto";
 import { v4 as uuidv4 } from "uuid";
 import { RefreshTokenFamilyModel } from "../models/refreshTokenFamily";
 import { redisClient } from "../config/redis";
+import { pool } from "../config/database";
 
 dotenv.config();
 
@@ -31,25 +32,40 @@ interface GenerateTokenOptions {
 }
 
 // ---------------------------------------------------------------------------
-// Key rotation support (#628)
+// Key rotation support (#628, #1080)
 //
 // Tokens are signed with a versioned key identified by a `kid` (key id) header
-// claim.  During rotation a NEW key is promoted to "active"; the previous key
-// remains in the keystore for GRACE_PERIOD_MS (7 days) so that tokens issued
-// before the rotation continue to verify.  After the grace period the old key
-// is automatically evicted.
+// claim.  Signing keys are persisted in the `jwt_signing_keys` table so that
+// rotation happens automatically without a redeploy:
+//
+//   * The active key is loaded from the database at startup (or seeded from
+//     JWT_SECRET on first boot).
+//   * When the active key is older than JWT_KEY_ROTATION_INTERVAL_DAYS
+//     (default 90 days) a new key is generated and promoted to "active".
+//   * Superseded keys remain in the keystore for JWT_KEY_GRACE_PERIOD_DAYS
+//     (default 7 days) so tokens issued before the rotation still verify.
+//     After the grace period they are evicted and rejected.
 //
 // Environment variables:
-//   JWT_SECRET              — The current active signing secret (always required)
-//   JWT_KEY_ID              — Identifier for JWT_SECRET (defaults to "v1")
-//   JWT_PREVIOUS_SECRET     — The previous secret still accepted during rotation
-//   JWT_PREVIOUS_KEY_ID     — Identifier for JWT_PREVIOUS_SECRET
-//   JWT_PREVIOUS_KEY_ISSUED_AT — Unix epoch (seconds) when the old key was superseded;
-//                               used to enforce the 7-day grace window
+//   JWT_SECRET                    — Seed secret used only when no key exists yet
+//   JWT_KEY_ROTATION_INTERVAL_DAYS — Days before the active key is rotated (default 90)
+//   JWT_KEY_GRACE_PERIOD_DAYS      — Days a superseded key stays valid (default 7)
 // ---------------------------------------------------------------------------
 
-/** Grace period during which a superseded key remains valid (7 days in ms). */
-export const KEY_ROTATION_GRACE_PERIOD_MS = 7 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function rotationIntervalMs(): number {
+  const days = Number(process.env.JWT_KEY_ROTATION_INTERVAL_DAYS ?? 90);
+  return (Number.isFinite(days) && days > 0 ? days : 90) * DAY_MS;
+}
+
+function gracePeriodMs(): number {
+  const days = Number(process.env.JWT_KEY_GRACE_PERIOD_DAYS ?? 7);
+  return (Number.isFinite(days) && days >= 0 ? days : 7) * DAY_MS;
+}
+
+/** Grace period during which a superseded key remains valid (default 7 days in ms). */
+export const KEY_ROTATION_GRACE_PERIOD_MS = gracePeriodMs();
 
 export interface JwtKeyEntry {
   keyId: string;
@@ -60,37 +76,150 @@ export interface JwtKeyEntry {
   expiresAt?: number;
 }
 
-/**
- * Returns the live keystore: `[activeKey, ...previousKeys]`.
- * Keys are derived from environment variables so they rotate without a redeploy
- * (assuming the environment is updated before old tokens expire).
- *
- * Exported so tests can inspect the keystore without reaching into internals.
- */
-export function buildKeyStore(): JwtKeyEntry[] {
-  const activeSecret = process.env.JWT_SECRET;
-  if (!activeSecret) throw new Error("JWT_SECRET is not defined in environment variables");
+interface JwtSigningKeyRow {
+  key_id: string;
+  secret: string;
+  active_since: string | number | Date;
+  expires_at: string | number | Date | null;
+  is_active: boolean;
+}
 
-  const activeKeyId = process.env.JWT_KEY_ID ?? "v1";
-  const store: JwtKeyEntry[] = [
-    { keyId: activeKeyId, secret: activeSecret, activeSince: 0 },
-  ];
+function toEpochMs(value: string | number | Date | null | undefined): number | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "number") return value;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? undefined : parsed;
+}
 
-  const prevSecret = process.env.JWT_PREVIOUS_SECRET;
-  const prevKeyId = process.env.JWT_PREVIOUS_KEY_ID;
-  const prevIssuedAt = process.env.JWT_PREVIOUS_KEY_ISSUED_AT;
+function rowToEntry(row: JwtSigningKeyRow): JwtKeyEntry {
+  return {
+    keyId: row.key_id,
+    secret: row.secret,
+    activeSince: toEpochMs(row.active_since) ?? 0,
+    expiresAt: toEpochMs(row.expires_at),
+  };
+}
 
-  if (prevSecret && prevKeyId) {
-    const supersededAt = prevIssuedAt ? parseInt(prevIssuedAt, 10) * 1000 : Date.now();
-    const expiresAt = supersededAt + KEY_ROTATION_GRACE_PERIOD_MS;
+// In-memory cache of the keystore, refreshed from the database.
+let cachedKeyStore: JwtKeyEntry[] | null = null;
 
-    // Only include the old key if we are still within the grace period.
-    if (Date.now() < expiresAt) {
-      store.push({ keyId: prevKeyId, secret: prevSecret, activeSince: 0, expiresAt });
-    }
+async function ensureSigningKeysTable(): Promise<void> {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS jwt_signing_keys (
+      key_id VARCHAR(64) PRIMARY KEY,
+      secret TEXT NOT NULL,
+      active_since TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMPTZ,
+      is_active BOOLEAN NOT NULL DEFAULT FALSE
+    )
+  `);
+}
+
+async function loadKeyStoreFromDb(): Promise<JwtKeyEntry[]> {
+  await ensureSigningKeysTable();
+
+  // Evict keys whose grace period has expired.
+  await pool.query(
+    `DELETE FROM jwt_signing_keys WHERE is_active = FALSE AND expires_at IS NOT NULL AND expires_at <= NOW()`,
+  );
+
+  const result = await pool.query<JwtSigningKeyRow>(
+    `SELECT key_id, secret, active_since, expires_at, is_active
+       FROM jwt_signing_keys
+      ORDER BY is_active DESC, active_since DESC`,
+  );
+
+  let entries = result.rows.map(rowToEntry);
+
+  if (entries.length === 0) {
+    // First boot: seed the keystore from JWT_SECRET.
+    const seedSecret = process.env.JWT_SECRET;
+    if (!seedSecret) throw new Error("JWT_SECRET is not defined in environment variables");
+    const seedKeyId = process.env.JWT_KEY_ID ?? `v1-${Date.now()}`;
+    await pool.query(
+      `INSERT INTO jwt_signing_keys (key_id, secret, active_since, expires_at, is_active)
+       VALUES ($1, $2, NOW(), NULL, TRUE)
+       ON CONFLICT (key_id) DO NOTHING`,
+      [seedKeyId, seedSecret],
+    );
+    entries = [{ keyId: seedKeyId, secret: seedSecret, activeSince: Date.now() }];
   }
 
+  cachedKeyStore = entries;
+  return entries;
+}
+
+/**
+ * Returns the live keystore: `[activeKey, ...previousKeys]`.
+ * The keystore is loaded from the database and cached in memory.
+ */
+export async function getKeyStore(): Promise<JwtKeyEntry[]> {
+  if (!cachedKeyStore) {
+    return loadKeyStoreFromDb();
+  }
+  return cachedKeyStore;
+}
+
+/**
+ * Synchronous accessor used by the signing/verification paths.  Requires the
+ * keystore to have been loaded (via initKeyStore() or a prior async call).
+ */
+export function buildKeyStore(): JwtKeyEntry[] {
+  if (!cachedKeyStore || cachedKeyStore.length === 0) {
+    throw new Error("JWT keystore has not been initialized; call initKeyStore() at startup");
+  }
+  return cachedKeyStore;
+}
+
+/**
+ * Loads the active signing key at startup and rotates it if it is older than
+ * the configured rotation interval.
+ */
+export async function initKeyStore(): Promise<JwtKeyEntry[]> {
+  const store = await loadKeyStoreFromDb();
+  const active = store[0];
+  if (active && Date.now() - active.activeSince >= rotationIntervalMs()) {
+    return rotateSigningKey();
+  }
   return store;
+}
+
+/**
+ * Generates a new signing key, promotes it to active, and schedules the
+ * previous active key for eviction after the grace period.
+ */
+export async function rotateSigningKey(): Promise<JwtKeyEntry[]> {
+  await ensureSigningKeysTable();
+  const now = Date.now();
+  const newKeyId = `v${now}-${crypto.randomBytes(4).toString("hex")}`;
+  const newSecret = crypto.randomBytes(48).toString("hex");
+  const expiresAt = new Date(now + gracePeriodMs());
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `UPDATE jwt_signing_keys
+          SET is_active = FALSE,
+              expires_at = COALESCE(expires_at, $1)
+        WHERE is_active = TRUE`,
+      [expiresAt],
+    );
+    await client.query(
+      `INSERT INTO jwt_signing_keys (key_id, secret, active_since, expires_at, is_active)
+       VALUES ($1, $2, NOW(), NULL, TRUE)`,
+      [newKeyId, newSecret],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  return loadKeyStoreFromDb();
 }
 
 /**
@@ -105,7 +234,10 @@ function getActiveKey(): JwtKeyEntry {
  * not in the store or its grace period has expired.
  */
 export function findKeyById(keyId: string): JwtKeyEntry | undefined {
-  return buildKeyStore().find((k) => k.keyId === keyId);
+  const entry = buildKeyStore().find((k) => k.keyId === keyId);
+  if (!entry) return undefined;
+  if (entry.expiresAt !== undefined && Date.now() >= entry.expiresAt) return undefined;
+  return entry;
 }
 
 // Keep a thin backward-compat helper so internal code that still calls
@@ -228,7 +360,7 @@ export async function generateRefreshToken(
   const token = jwt.sign(payload, signingKey.secret, {
     expiresIn: REFRESH_TOKEN_EXPIRES_IN,
     keyid: signingKey.keyId,
-  });
+  } as jwt.SignOptions);
   await refreshTokenFamilyModel.create({ user_id: userId, family_id: famId, token, parent_token: parentTokenId });
   return token;
 }
@@ -256,7 +388,7 @@ export function verifyToken(token: string): JWTPayload {
   if (kid) {
     const entry = findKeyById(kid);
     if (!entry) {
-      throw new Error(`Invalid token: unknown key id '${kid}'`);
+      throw new Error(`Invalid token: unknown or expired key id '${kid}'`);
     }
     secret = entry.secret;
   } else {
@@ -292,7 +424,7 @@ export async function verifyRefreshToken(token: string): Promise<RefreshTokenPay
   let secret: string;
   if (kid) {
     const entry = findKeyById(kid);
-    if (!entry) throw new Error(`Invalid refresh token: unknown key id '${kid}'`);
+    if (!entry) throw new Error(`Invalid refresh token: unknown or expired key id '${kid}'`);
     secret = entry.secret;
   } else {
     secret = getJwtSecret();

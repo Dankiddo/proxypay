@@ -1,6 +1,7 @@
 import { pool } from "../src/config/database";
 import { encrypt, decrypt } from "../src/utils/encryption";
 import { env } from "../src/config/env";
+import { rotateSigningKey, getActiveSigningKey } from "../src/auth/jwt";
 
 interface ColumnConfig {
   name: string;
@@ -168,13 +169,41 @@ async function runRotation() {
       console.log(` - Errors: ${errorCount} fields`);
     }
     
-    console.log("\n=== Key Rotation Completed Successfully ===");
+    console.log("\n=== PII Key Rotation Completed Successfully ===");
   } catch (err) {
     console.error("\n[Fatal Error] Key rotation job failed:", err);
     process.exit(1);
   } finally {
     client.release();
     await pool.end();
+  }
+
+  await runJwtKeyRotation();
+}
+
+async function runJwtKeyRotation() {
+  console.log("\n=== JWT Signing Key Rotation ===");
+  try {
+    const active = await getActiveSigningKey();
+    if (active && !active.needsRotation) {
+      console.log(
+        `Active signing key ${active.kid} is still within its rotation interval (expires ${active.expiresAt.toISOString()}); skipping rotation.`
+      );
+      return;
+    }
+
+    const rotated = await rotateSigningKey();
+    if (!rotated) {
+      console.error("Error: JWT signing key rotation did not produce a new key.");
+      process.exit(1);
+    }
+
+    console.log(`Rotated JWT signing key. New key id: ${rotated.kid}`);
+    console.log(`New key expires at: ${rotated.expiresAt.toISOString()}`);
+    console.log("\n=== JWT Signing Key Rotation Completed Successfully ===");
+  } catch (err) {
+    console.error("\n[Fatal Error] JWT signing key rotation failed:", err);
+    process.exit(1);
   }
 }
 

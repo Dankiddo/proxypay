@@ -249,6 +249,35 @@ export const env = cleanEnv(process.env, {
     desc: "How often (ms) pool utilization monitoring samples pool gauges",
     example: "5000",
   }),
+  SECRET_ROTATION_ENABLED: bool({
+    default: false,
+    desc: "Whether automated secret rotation is enabled",
+  }),
+  SECRET_ROTATION_INTERVAL_DAYS: num({
+    default: 90,
+    desc: "Number of days between automated secret rotations",
+    example: "90",
+  }),
+  SECRET_RELOAD_INTERVAL_MS: num({
+    default: 300000,
+    desc: "How often (ms) the application reloads secrets from the secret manager without restarting",
+    example: "300000",
+  }),
+  SECRET_MANAGER_PROVIDER: str({
+    default: "env",
+    desc: "Secret manager provider used to load and rotate secrets (e.g. env, aws-secrets-manager, vault)",
+    example: "env",
+  }),
+  JWT_KEY_ROTATION_INTERVAL_DAYS: num({
+    default: 90,
+    desc: "Number of days between automatic JWT signing key rotations",
+    example: "90",
+  }),
+  JWT_KEY_GRACE_PERIOD_DAYS: num({
+    default: 7,
+    desc: "Number of days previous JWT signing keys remain valid for verification after rotation",
+    example: "7",
+  }),
 });
 
 // Re-export specific values for convenience
@@ -302,4 +331,10 @@ export const {
   DB_REPLICA_POOL_IDLE_TIMEOUT_MS,
   DB_REPLICA_POOL_CONNECTION_TIMEOUT_MS,
   DB_POOL_MONITOR_INTERVAL_MS,
+  SECRET_ROTATION_ENABLED,
+  SECRET_ROTATION_INTERVAL_DAYS,
+  SECRET_RELOAD_INTERVAL_MS,
+  SECRET_MANAGER_PROVIDER,
+  JWT_KEY_ROTATION_INTERVAL_DAYS,
+  JWT_KEY_GRACE_PERIOD_DAYS,
 } = env;
