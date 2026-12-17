@@ -1,5 +1,6 @@
 import { createClient, RedisClientType } from "redis";
 import { healthCheckResponseTimeSeconds } from "../../../utils/metrics";
+import logger from "../../../utils/logger";
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -76,18 +77,23 @@ function log(
     ...meta,
   });
   if (level === "error") {
-    console.error(line);
+    logger.error(line);
   } else if (level === "warn") {
-    console.warn(line);
+    logger.warn(line);
   } else {
-    console.log(line);
+    logger.info(line);
   }
 }
 
 // ─── Cache (Redis + in-process fallback) ──────────────────────────────────────
 
 const CACHE_KEY = "mobilemoney:health";
-const CACHE_TTL_SECONDS = 5 * 60; // 5 minutes
+// Issue #1055 — a 5 minute cache hid provider outages for up to 5 minutes.
+// The cache now defaults to 30 seconds so failover decisions are based on
+// health data that is at most half a minute old.
+const CACHE_TTL_SECONDS = Number(
+  process.env.PROVIDER_HEALTH_CACHE_TTL_SECONDS ?? 30,
+);
 
 /** Lazily initialised Redis client — reuses the project's REDIS_URL. */
 let redisClient: RedisClientType | null = null;
@@ -149,6 +155,137 @@ async function setCached(result: MobileMoneyHealthResult): Promise<void> {
   }
   _inProcessCache.result = result;
   _inProcessCache.expiresAt = Date.now() + CACHE_TTL_SECONDS * 1_000;
+}
+
+// ─── Immediate failover overrides (Issue #1055) ───────────────────────────────
+
+/**
+ * Provider marked degraded by a failing live request. Routing must stop
+ * favoring the provider right away instead of waiting for the next
+ * scheduled health check.
+ */
+export interface DegradedOverride {
+  provider: ProviderName;
+  reason: string;
+  markedAt: string;
+  expiresAt: number;
+}
+
+const DEGRADED_TTL_SECONDS = Number(
+  process.env.PROVIDER_DEGRADED_OVERRIDE_TTL_SECONDS ?? 60,
+);
+
+const degradedOverrides = new Map<ProviderName, DegradedOverride>();
+
+function degradedRedisKey(provider: ProviderName): string {
+  return `${CACHE_KEY}:degraded:${provider}`;
+}
+
+function pruneExpiredOverrides(): void {
+  const now = Date.now();
+  for (const [provider, override] of degradedOverrides) {
+    if (override.expiresAt <= now) {
+      degradedOverrides.delete(provider);
+    }
+  }
+}
+
+/** Records an override both in-process and in Redis (best effort). */
+async function persistOverride(
+  override: DegradedOverride,
+): Promise<void> {
+  degradedOverrides.set(override.provider, override);
+
+  const client = await getRedisClient();
+  if (!client) return;
+  try {
+    await client.set(degradedRedisKey(override.provider), override.reason, {
+      EX: DEGRADED_TTL_SECONDS,
+    });
+  } catch {
+    /* Redis write error → in-process override still applies */
+  }
+}
+
+async function removePersistedOverride(provider: ProviderName): Promise<void> {
+  degradedOverrides.delete(provider);
+
+  const client = await getRedisClient();
+  if (!client) return;
+  try {
+    await client.del(degradedRedisKey(provider));
+  } catch {
+    /* Redis delete error → ignore */
+  }
+}
+
+async function invalidateHealthCache(): Promise<void> {
+  _inProcessCache.result = null;
+  _inProcessCache.expiresAt = 0;
+
+  const client = await getRedisClient();
+  if (!client) return;
+  try {
+    await client.del(CACHE_KEY);
+  } catch {
+    /* Redis delete error → ignore */
+  }
+}
+
+function applyDegradedOverrides(
+  result: MobileMoneyHealthResult,
+): MobileMoneyHealthResult {
+  pruneExpiredOverrides();
+  if (degradedOverrides.size === 0) return result;
+
+  const providers = { ...result.providers };
+  for (const [provider, override] of degradedOverrides) {
+    const current = providers[provider];
+    if (current && current.status === "up") {
+      providers[provider] = {
+        status: "down",
+        responseTime: current.responseTime,
+      };
+      log("warn", "Provider degraded by live request failure — routing failover applied", {
+        provider,
+        reason: override.reason,
+        markedAt: override.markedAt,
+        expiresAt: new Date(override.expiresAt).toISOString(),
+      });
+    }
+  }
+  return { providers };
+}
+
+/**
+ * Immediate failover hook (Issue #1055). Callers invoke this as soon as a
+ * provider request fails; the provider is reported as down for routing until
+ * the override expires or a successful request clears it — no waiting for the
+ * next scheduled health check.
+ */
+export async function markProviderDegraded(
+  provider: ProviderName,
+  reason: string,
+): Promise<void> {
+  const now = Date.now();
+  await persistOverride({
+    provider,
+    reason: reason || "provider request failed",
+    markedAt: new Date().toISOString(),
+    expiresAt: now + DEGRADED_TTL_SECONDS * 1_000,
+  });
+  await invalidateHealthCache();
+}
+
+/** Clears a degradation override after a successful provider interaction. */
+export async function markProviderHealthy(
+  provider: ProviderName,
+): Promise<void> {
+  const hadOverride = degradedOverrides.has(provider);
+  await removePersistedOverride(provider);
+  if (hadOverride) {
+    await invalidateHealthCache();
+  }
 }
 
 // ─── Circuit breaker ──────────────────────────────────────────────────────────
@@ -302,17 +439,25 @@ export async function pingProvider(
  *
  * Suitable for inclusion in GET /health — it never rejects.
  *
+ * Issue #1055 — `forceRefresh` bypasses the short cache so the watchdog job
+ * always pings live, and any live-request degradation override overrides the
+ * cached/scheduled verdict immediately.
+ *
  * @param providers  Override the default list (useful in tests).
  * @param fetchFn    Override the fetch implementation (useful in tests).
+ * @param forceRefresh  Skip the cache and ping providers live.
  */
 export async function checkMobileMoneyHealth(
   providers: ProviderConfig[] = DEFAULT_PROVIDERS,
   fetchFn: typeof fetch = fetch,
+  forceRefresh = false,
 ): Promise<MobileMoneyHealthResult> {
-  const cached = await getCached();
-  if (cached) {
-    log("info", "Returning cached mobile money health");
-    return cached;
+  if (!forceRefresh) {
+    const cached = await getCached();
+    if (cached) {
+      log("info", "Returning cached mobile money health");
+      return applyDegradedOverrides(cached);
+    }
   }
 
   // Ping concurrently so a slow provider doesn't delay the others
@@ -333,7 +478,7 @@ export async function checkMobileMoneyHealth(
 
   const result: MobileMoneyHealthResult = { providers: providersMap };
   await setCached(result);
-  return result;
+  return applyDegradedOverrides(result);
 }
 
 // ─── Test-only helpers ────────────────────────────────────────────────────────
@@ -348,4 +493,9 @@ export function _clearCache(): void {
 /** Resets all circuit-breaker state.  Call in beforeEach. */
 export function _resetCircuits(): void {
   _circuitMap.clear();
+}
+
+/** Clears degradation overrides.  Call in beforeEach. */
+export function _clearDegradedOverrides(): void {
+  degradedOverrides.clear();
 }

@@ -1,6 +1,10 @@
 import { Queue, QueueEvents, Worker } from "bullmq";
 import IORedis from "ioredis";
 import logger from "../../utils/logger";
+import {
+  markProviderDegraded,
+  ProviderName,
+} from "./providers/healthCheck";
 
 const QUEUE_NAME = "mobile-money-provider-calls";
 const DEAD_LETTER_QUEUE_NAME = `${QUEUE_NAME}-dlq`;
@@ -263,8 +267,25 @@ function ensureWorker(): void {
     const maxAttempts = Number(job.opts?.attempts ?? 1);
     const attemptsMade = job.attemptsMade ?? 0;
     if (attemptsMade < maxAttempts) return; // retries still pending
+
+    // Issue #1055 — immediate failover: a provider call that exhausted its
+    // retry budget marks the provider degraded for routing without waiting
+    // for the next scheduled health check.
+    const failedCall = job.data as ProviderCall;
+    const failedProvider = failedCall.provider?.toLowerCase();
+    if (
+      failedProvider === "mtn" ||
+      failedProvider === "airtel" ||
+      failedProvider === "orange"
+    ) {
+      void markProviderDegraded(
+        failedProvider as ProviderName,
+        `${failedCall.operation} failed after ${attemptsMade} attempt(s): ${err?.message ?? "unknown error"}`,
+      );
+    }
+
     void moveToDeadLetter(
-      job.data as ProviderCall,
+      failedCall,
       err?.message ?? "Provider call failed after all retry attempts",
       attemptsMade,
     );
