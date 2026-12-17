@@ -2,6 +2,11 @@ import axios from "axios";
 import { randomUUID } from "crypto";
 import logger from "../../../utils/logger";
 import { maskPII } from "../../../utils/masking";
+import { retryWithProviderBackoff } from "../../../utils/providerRetry";
+import {
+  markProviderDegraded,
+  markProviderHealthy,
+} from "./healthCheck";
 
 interface MtnBalanceResponse {
   availableBalance?: string | number;
@@ -28,6 +33,8 @@ export class MTNProvider {
   private subscriptionKey: string;
   private baseUrl = "https://sandbox.momodeveloper.mtn.com";
   private environment: string;
+  /** Issue #1052 — retry budget for transient MTN API failures. */
+  private maxAttempts: number;
 
   constructor() {
     this.apiKey = process.env.MTN_API_KEY || "";
@@ -37,6 +44,24 @@ export class MTNProvider {
     if (process.env.MTN_BASE_URL) {
       this.baseUrl = process.env.MTN_BASE_URL;
     }
+    const configuredAttempts = Number(process.env.MTN_REQUEST_MAX_ATTEMPTS ?? 3);
+    this.maxAttempts = Number.isFinite(configuredAttempts) && configuredAttempts > 0
+      ? Math.floor(configuredAttempts)
+      : 3;
+  }
+
+  /**
+   * Issue #1052 — runs a provider request through the central retry utility.
+   * Transient failures (5xx, timeouts, connection resets) are retried with
+   * exponential backoff; permanent failures (4xx bad request / auth) fail
+   * immediately per the classification in utils/providerRetry (#1053).
+   */
+  private async withProviderRetry<T>(
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    return retryWithProviderBackoff(operation, {
+      maxAttempts: this.maxAttempts,
+    });
   }
 
   private async getAccessToken(): Promise<string> {
@@ -131,22 +156,24 @@ export class MTNProvider {
     const startTime = Date.now();
 
     try {
-      const response = await axios.post(
-        `${this.baseUrl}/collection/v1_0/requesttopay`,
-        {
-          amount,
-          currency: "EUR",
-          externalId: randomUUID(),
-          payer: { partyIdType: "MSISDN", partyId: phoneNumber },
-          payerMessage: "Payment for Stellar deposit",
-          payeeNote: "Deposit",
-        },
-        {
-          headers: {
-            "Ocp-Apim-Subscription-Key": this.subscriptionKey,
-            "X-Target-Environment": "sandbox",
+      const response = await this.withProviderRetry(() =>
+        axios.post(
+          `${this.baseUrl}/collection/v1_0/requesttopay`,
+          {
+            amount,
+            currency: "EUR",
+            externalId: randomUUID(),
+            payer: { partyIdType: "MSISDN", partyId: phoneNumber },
+            payerMessage: "Payment for Stellar deposit",
+            payeeNote: "Deposit",
           },
-        },
+          {
+            headers: {
+              "Ocp-Apim-Subscription-Key": this.subscriptionKey,
+              "X-Target-Environment": "sandbox",
+            },
+          },
+        ),
       );
 
       const duration = Date.now() - startTime;
@@ -154,6 +181,7 @@ export class MTNProvider {
         maskPII({ duration, status: response.status }),
         "MTN: Payment request successful",
       );
+      void markProviderHealthy("mtn");
 
       return {
         success: true,
@@ -169,6 +197,12 @@ export class MTNProvider {
           response: error.response?.data,
         }),
         "MTN: Payment request failed",
+      );
+      // Issue #1055 — immediate failover: mark MTN degraded for routing
+      // right away instead of waiting for the next scheduled health check.
+      void markProviderDegraded(
+        "mtn",
+        error?.message ?? "MTN payment request failed",
       );
       return {
         success: false,
@@ -188,31 +222,34 @@ export class MTNProvider {
       const payoutReference = `PAYOUT-${randomUUID()}`;
 
       // MTN disbursement single payout API endpoint
-      const response = await axios.post(
-        `${this.baseUrl}/disbursement/v1_0/transfer`,
-        {
-          amount,
-          currency: "XAF",
-          externalId: payoutReference,
-          payee: {
-            partyIdType: "MSISDN",
-            partyId: phoneNumber,
+      const response = await this.withProviderRetry(() =>
+        axios.post(
+          `${this.baseUrl}/disbursement/v1_0/transfer`,
+          {
+            amount,
+            currency: "XAF",
+            externalId: payoutReference,
+            payee: {
+              partyIdType: "MSISDN",
+              partyId: phoneNumber,
+            },
+            payerMessage: "Payout transfer",
+            payeeNote: "Transfer",
           },
-          payerMessage: "Payout transfer",
-          payeeNote: "Transfer",
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Ocp-Apim-Subscription-Key": this.subscriptionKey,
-            "X-Target-Environment": this.environment,
-            "Content-Type": "application/json",
+          {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Ocp-Apim-Subscription-Key": this.subscriptionKey,
+              "X-Target-Environment": this.environment,
+              "Content-Type": "application/json",
+            },
           },
-        },
+        ),
       );
 
       const duration = Date.now() - startTime;
       const status = String(response.data?.status ?? "").toUpperCase();
+      void markProviderHealthy("mtn");
 
       // Map provider statuses to success/failure
       // MTN disbursement responses include: PENDING, ACCEPTED, FAILED, etc.
@@ -263,6 +300,11 @@ export class MTNProvider {
         "MTN: Payout request failed",
       );
 
+      // Issue #1055 — immediate failover on payout failure.
+      void markProviderDegraded(
+        "mtn",
+        error?.message ?? "MTN payout request failed",
+      );
       return {
         success: false,
         error,
@@ -316,28 +358,30 @@ export class MTNProvider {
       const batchReference = `BATCH-${randomUUID()}`;
 
       // MTN disbursement batch API endpoint
-      const response = await axios.post(
-        `${this.baseUrl}/disbursement/v2_0/batch-payout`,
-        {
-          batchReference,
-          items: items.map((item) => ({
-            referenceId: item.referenceId,
-            amount: item.amount,
-            currency: "XAF",
-            payee: {
-              partyIdType: "MSISDN",
-              partyId: item.phoneNumber,
-            },
-          })),
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Ocp-Apim-Subscription-Key": this.subscriptionKey,
-            "X-Target-Environment": this.environment,
-            "Content-Type": "application/json",
+      const response = await this.withProviderRetry(() =>
+        axios.post(
+          `${this.baseUrl}/disbursement/v2_0/batch-payout`,
+          {
+            batchReference,
+            items: items.map((item) => ({
+              referenceId: item.referenceId,
+              amount: item.amount,
+              currency: "XAF",
+              payee: {
+                partyIdType: "MSISDN",
+                partyId: item.phoneNumber,
+              },
+            })),
           },
-        },
+          {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Ocp-Apim-Subscription-Key": this.subscriptionKey,
+              "X-Target-Environment": this.environment,
+              "Content-Type": "application/json",
+            },
+          },
+        ),
       );
 
       const duration = Date.now() - startTime;
@@ -408,6 +452,9 @@ export class MTNProvider {
         "MTN: Batch payout failed",
       );
 
+      // Issue #1055 — immediate failover on batch payout failure.
+      void markProviderDegraded("mtn", errorMessage);
+
       return {
         success: false,
         results: items.map((item) => ({
@@ -425,15 +472,17 @@ export class MTNProvider {
   ): Promise<{ status: "completed" | "failed" | "pending" | "unknown" }> {
     try {
       const token = await this.getAccessToken();
-      const response = await axios.get(
-        `${this.baseUrl}/collection/v1_0/requesttopay/${encodeURIComponent(referenceId)}`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Ocp-Apim-Subscription-Key": this.subscriptionKey,
-            "X-Target-Environment": this.environment,
+      const response = await this.withProviderRetry(() =>
+        axios.get(
+          `${this.baseUrl}/collection/v1_0/requesttopay/${encodeURIComponent(referenceId)}`,
+          {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Ocp-Apim-Subscription-Key": this.subscriptionKey,
+              "X-Target-Environment": this.environment,
+            },
           },
-        },
+        ),
       );
       const providerStatus = String(response.data?.status ?? "").toUpperCase();
       if (providerStatus === "SUCCESSFUL") return { status: "completed" };

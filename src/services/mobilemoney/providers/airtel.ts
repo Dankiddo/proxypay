@@ -7,6 +7,10 @@ import axios, {
 
 import logger from "../../../utils/logger";
 import { maskPII } from "../../../utils/masking";
+import {
+  isTransientProviderError,
+  providerBackoffDelayMs,
+} from "../../../utils/providerRetry";
 import { formatPhoneForProvider } from "../../../utils/phoneUtils";
 import {
   SessionRequestQueue,
@@ -627,7 +631,12 @@ export class AirtelService {
         return response;
       } catch (error) {
         lastError = error;
-        if (attempt >= this.config.maxAttempts) {
+        // Issue #1053 — permanent errors (4xx bad request / auth failures)
+        // must not be retried: the retry fails identically.
+        if (
+          !isTransientProviderError(error) ||
+          attempt >= this.config.maxAttempts
+        ) {
           throw error;
         }
         await this.delay(attempt);
@@ -1348,7 +1357,11 @@ export class AirtelService {
   }
 
   private async delay(attempt: number): Promise<void> {
-    await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+    // Issue #1052 — central exponential backoff curve:
+    // delay = Math.min(100 * 2^attempt, 10000) ms.
+    await new Promise((resolve) =>
+      setTimeout(resolve, providerBackoffDelayMs(attempt)),
+    );
   }
 }
 

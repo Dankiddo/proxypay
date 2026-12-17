@@ -2,6 +2,10 @@ import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse } from "axios";
 
 import logger from "../../../utils/logger";
 import { maskPII } from "../../../utils/masking";
+import {
+  isTransientProviderError,
+  providerBackoffDelayMs,
+} from "../../../utils/providerRetry";
 import { Browser, BrowserContext, Page, chromium } from "playwright";
 import {
   SessionRequestQueue,
@@ -519,7 +523,12 @@ export class OrangeProvider {
         return response;
       } catch (error) {
         lastError = error;
-        if (attempt >= this.config.maxAttempts) {
+        // Issue #1053 — permanent errors (4xx bad request / auth failures)
+        // must not be retried: the retry fails identically.
+        if (
+          !isTransientProviderError(error) ||
+          attempt >= this.config.maxAttempts
+        ) {
           throw error;
         }
         await this.delay(attempt);
@@ -1243,8 +1252,10 @@ export class OrangeProvider {
   }
 
   private async delay(attempt: number): Promise<void> {
+    // Issue #1052 — central exponential backoff curve:
+    // delay = Math.min(100 * 2^attempt, 10000) ms.
     await new Promise((resolve) =>
-      setTimeout(resolve, Math.min(250 * attempt, 1000)),
+      setTimeout(resolve, providerBackoffDelayMs(attempt)),
     );
   }
 }
