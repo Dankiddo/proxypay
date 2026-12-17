@@ -8,6 +8,7 @@ import { evaluateGeoLoginAccess } from "../auth/geo";
 import { queryRead } from "../config/database";
 import { ScopeGroup } from "../auth/apikeys";
 import { checkAccountStatus } from "./checkAccountStatus";
+import { auditlogService } from "../services/auditlog";
 
 type RequestUser = {
   id: string;
@@ -127,7 +128,7 @@ export const requireAuth = async (
     // 1. Look up from the database first (scoped keys)
     try {
       const result = await queryRead(
-        `SELECT permissions, is_active, expires_at,
+        `SELECT id, user_id, permissions, is_active, expires_at,
                 (expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP) AS is_expired
            FROM api_keys
           WHERE key = $1
@@ -146,6 +147,18 @@ export const requireAuth = async (
 
         (req as AuthRequest).user = { id: "api-key-user", role: "admin" };
         (req as any).apiKeyPermissions = row.permissions;
+
+        try {
+          await auditlogService.log({
+            action: "API_KEY_USED",
+            apiKeyId: row.id,
+            userId: row.user_id,
+            timestamp: Date.now(),
+          });
+        } catch (auditErr) {
+          console.error("[requireAuth] API key audit log failed:", auditErr);
+        }
+
         return next();
       }
     } catch (err) {
@@ -158,6 +171,18 @@ export const requireAuth = async (
     if (apiKey === ADMIN_API_KEY) {
       (req as AuthRequest).user = { id: "admin-system", role: "admin" };
       (req as any).apiKeyPermissions = ScopeGroup.FULL_ACCESS;
+
+      try {
+        await auditlogService.log({
+          action: "API_KEY_USED",
+          apiKeyId: "system-admin-key",
+          userId: "admin-system",
+          timestamp: Date.now(),
+        });
+      } catch (auditErr) {
+        console.error("[requireAuth] API key audit log failed:", auditErr);
+      }
+
       return next();
     }
 
@@ -264,8 +289,4 @@ export const requirePermission = (permission: string) => {
       (await isReadOnlyImpersonation(req))
     ) {
       if (req.jwtUser) {
-        logImpersonationEvent("IMPERSONATION_MUTATION_BLOCKED", req, req.jwtUser);
-      }
-      return res.status(403)
-
-/* … truncated 1694 chars — edit only what you need near the top … */
+        logImpersonationEvent("IMPERSONATION_MUTATION_BLOCKED", req,
