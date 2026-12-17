@@ -16,3 +16,8 @@ ProxyPay is a service that bridges Mobile Money (like MTN, Vodafone, etc.) with
   - Smart contracts: Soroban WebAssembly contracts (Cargo/Rust)
   - SDKs: Auto-generated OpenAPI SDKs for clients
   - DevOps: Docker, Kubernetes, Terraform, Cloud Run deployment
+
+## Handsoff notes
+
+<!-- handsoff-issue-1015 -->
+- #1015: Double-entry ledger entry posting without balance validation
