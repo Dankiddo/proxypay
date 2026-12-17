@@ -127,7 +127,8 @@ export const requireAuth = async (
     // 1. Look up from the database first (scoped keys)
     try {
       const result = await queryRead(
-        `SELECT permissions, is_active, expires_at
+        `SELECT permissions, is_active, expires_at,
+                (expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP) AS is_expired
            FROM api_keys
           WHERE key = $1
           LIMIT 1`,
@@ -139,7 +140,7 @@ export const requireAuth = async (
         if (!row.is_active) {
           return res.status(401).json({ error: "Unauthorized", message: "API key is inactive" });
         }
-        if (row.expires_at && new Date(row.expires_at) < new Date()) {
+        if (row.is_expired) {
           return res.status(401).json({ error: "Unauthorized", message: "API key has expired" });
         }
 
@@ -265,68 +266,6 @@ export const requirePermission = (permission: string) => {
       if (req.jwtUser) {
         logImpersonationEvent("IMPERSONATION_MUTATION_BLOCKED", req, req.jwtUser);
       }
-      return res.status(403).json({
-        error: "Impersonation session is read-only",
-        message: "Mutations are disabled while impersonating a user",
-      });
-    }
+      return res.status(403)
 
-    if (role === "admin" || role === "superadmin") {
-      return next();
-    }
-
-    const explicit = req.userPermissions;
-    if (Array.isArray(explicit) && explicit.includes(permission)) {
-      return next();
-    }
-
-    const apiKeyPermissions = (req as any).apiKeyPermissions;
-    if (
-      typeof apiKeyPermissions === "number" &&
-      (apiKeyPermissions & ScopeGroup.FULL_ACCESS) === ScopeGroup.FULL_ACCESS
-    ) {
-      return next();
-    }
-
-    return res.status(403).json({
-      error: "Forbidden",
-      message: `Missing required permission: ${permission}`,
-    });
-  };
-};
-
-/**
- * JWT Authentication middleware that verifies JWT tokens
- * and attaches user information to the request object
- * Includes IP geofencing validation for operational regions
- * and account status enforcement
- */
-export async function authenticateToken(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): Promise<void> {
-  const authHeader = req.headers.authorization;
-  const token = authHeader && authHeader.split(" ")[1]; // Bearer TOKEN
-
-  if (!token) {
-    res.status(401).json({
-      error: "Access denied",
-      message: "No token provided",
-    });
-    return;
-  }
-
-  try {
-    const decoded = await verifyTokenStateful(
-      token,
-      createSessionBinding(req.header("X-Device-ID"), req.get("user-agent")),
-    );
-    if (rejectMutationDuringImpersonation(req, res, decoded)) {
-      return;
-    }
-
-    // IP Geofencing validation
-    const geoAccess = await e
-
-/* … truncated 1926 chars — edit only what you need near the top … */
+/* … truncated 1694 chars — edit only what you need near the top … */
