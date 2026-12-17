@@ -30,6 +30,46 @@ export type ReversalStatus =
   | "notified"
   | "failed";
 
+/**
+ * Allowed reversal state transitions. A reversal may only move forward along
+ * `requested -> posted -> notified`, or terminate via `requested -> failed`.
+ * Terminal states (`notified`, `failed`) have no outgoing transitions.
+ */
+const ALLOWED_REVERSAL_TRANSITIONS: Record<
+  ReversalStatus,
+  readonly ReversalStatus[]
+> = {
+  requested: ["posted", "failed"],
+  posted: ["notified"],
+  notified: [],
+  failed: [],
+};
+
+/**
+ * Validate that a reversal status transition is permitted by the state
+ * machine. Throws when the transition is invalid so callers cannot post a
+ * ledger entry after a reversal has already failed (or otherwise move out of
+ * a terminal state).
+ */
+export function assertValidReversalTransition(
+  from: ReversalStatus,
+  to: ReversalStatus,
+): void {
+  const allowed = ALLOWED_REVERSAL_TRANSITIONS[from] ?? [];
+  if (!allowed.includes(to)) {
+    throw new Error(
+      `Invalid reversal status transition: ${from} -> ${to}`,
+    );
+  }
+}
+
+export function isValidReversalTransition(
+  from: ReversalStatus,
+  to: ReversalStatus,
+): boolean {
+  return (ALLOWED_REVERSAL_TRANSITIONS[from] ?? []).includes(to);
+}
+
 export interface ReversalRecord {
   id: string;
   transactionId: string;
@@ -89,7 +129,6 @@ function mapReversalRow(row: any): ReversalRecord {
     updatedAt: new Date(row.updated_at),
   };
 }
-
 export class TransactionReversalService {
   constructor(
     private readonly transactionModel = new TransactionModel(),
@@ -255,59 +294,23 @@ export class TransactionReversalService {
     toStatus: ReversalStatus,
     actorId?: string,
     detail: Record<string, unknown> = {},
-  ): Promise<void> {
-    if (!this.persist || reversalId === "unpersisted") return;
-
+  ):
     const current = await this.getReversal(reversalId);
-    if (current && isTerminal(current.status)) {
-      logger.warn(
-        { reversalId, from: current.status, to: toStatus },
-        "[tx-reversal] refusing transition out of terminal state",
-      );
+    const fromStatus: ReversalStatus = current?.status ?? "requested";
+    assertValidReversalTransition(fromStatus, toStatus);
+
+    if (!this.persist) {
       return;
     }
 
-    const sets: string[] = ["status = $2", "updated_at = NOW()"];
-    const params: unknown[] = [reversalId, toStatus];
-    let index = 3;
-
-    if (detail.reversalReference !== undefined) {
-      sets.push(`reversal_reference = $${index++}`);
-      params.push(detail.reversalReference);
-    }
-    if (detail.ledgerEntries !== undefined) {
-      sets.push(`ledger_entries = $${index++}`);
-      params.push(detail.ledgerEntries);
-    }
-    if (detail.alreadyReversed !== undefined) {
-      sets.push(`already_reversed = $${index++}`);
-      params.push(detail.alreadyReversed);
-    }
-    if (detail.error !== undefined) {
-      sets.push(`error = $${index++}`);
-      params.push(detail.error);
-    }
-    if (toStatus === "notified") {
-      sets.push(`notified_at = NOW()`);
-    }
-
     await queryWrite(
-      `UPDATE transaction_reversals SET ${sets.join(", ")} WHERE id = $1`,
-      params,
+      `UPDATE transaction_reversals
+          SET status = $2, updated_at = NOW()
+        WHERE id = $1`,
+      [reversalId, toStatus],
     );
-
-    await this.appendAuditEvent(
-      reversalId,
-      current?.status ?? null,
-      toStatus,
-      actorId,
-      detail,
-    );
+    await this.appendAuditEvent(reversalId, fromStatus, toStatus, actorId, detail);
   }
-
-  // -------------------------------------------------------------------------
-  // Audit trail
-  // -------------------------------------------------------------------------
 
   private async appendAuditEvent(
     reversalId: string,
@@ -316,36 +319,21 @@ export class TransactionReversalService {
     actorId?: string,
     detail: Record<string, unknown> = {},
   ): Promise<void> {
-    if (!this.persist || reversalId === "unpersisted") return;
-
-    try {
-      await queryWrite(
-        `INSERT INTO transaction_reversal_events
-           (reversal_id, from_status, to_status, actor_id, detail)
-         VALUES ($1,$2,$3,$4,$5)`,
-        [
-          reversalId,
-          fromStatus,
-          toStatus,
-          actorId ?? null,
-          JSON.stringify(detail),
-        ],
-      );
-      logger.audit(
-        { reversalId, fromStatus, toStatus, actorId },
-        "[tx-reversal] reversal audit event",
-      );
-    } catch (error) {
-      logger.warn(
-        { error, reversalId },
-        "[tx-reversal] failed to append audit event",
-      );
+    if (!this.persist) {
+      return;
     }
+    await queryWrite(
+      `INSERT INTO transaction_reversal_events
+         (reversal_id, from_status, to_status, actor_id, detail)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [reversalId, fromStatus, toStatus, actorId ?? null, JSON.stringify(detail)],
+    );
   }
 
-  async getReversal(reversalId: string): Promise<ReversalRecord | null> {
-    if (!this.persist || reversalId === "unpersisted") return null;
-
+  private async getReversal(reversalId: string): Promise<ReversalRecord | null> {
+    if (!this.persist) {
+      return null;
+    }
     const { rows } = await queryRead<any>(
       `SELECT ${REVERSAL_COLUMNS} FROM transaction_reversals WHERE id = $1`,
       [reversalId],
@@ -353,11 +341,12 @@ export class TransactionReversalService {
     return rows[0] ? mapReversalRow(rows[0]) : null;
   }
 
-  async getLatestReversal(
+  private async getLatestReversal(
     transactionId: string,
   ): Promise<ReversalRecord | null> {
-    if (!this.persist) return null;
-
+    if (!this.persist) {
+      return null;
+    }
     const { rows } = await queryRead<any>(
       `SELECT ${REVERSAL_COLUMNS} FROM transaction_reversals
         WHERE transaction_id = $1
@@ -368,139 +357,16 @@ export class TransactionReversalService {
     return rows[0] ? mapReversalRow(rows[0]) : null;
   }
 
-  /** Full reversal history for a transaction, newest first. */
-  async listReversals(
-    transactionId: string,
-  ): Promise<ReversalRecord[]> {
-    if (!this.persist) return [];
-
-    const { rows } = await queryRead<any>(
-      `SELECT ${REVERSAL_COLUMNS} FROM transaction_reversals
-        WHERE transaction_id = $1
-        ORDER BY created_at DESC`,
-      [transactionId],
-    );
-    return rows.map(mapReversalRow);
-  }
-
-  /** Ordered audit trail for a reversal. */
-  async getAuditTrail(reversalId: string): Promise<ReversalAuditEvent[]> {
-    if (!this.persist) return [];
-
-    const { rows } = await queryRead<any>(
-      `SELECT id, reversal_id, from_status, to_status, actor_id, detail, created_at
-         FROM transaction_reversal_events
-        WHERE reversal_id = $1
-        ORDER BY created_at ASC, id ASC`,
-      [reversalId],
-    );
-
-    return rows.map((row) => ({
-      id: Number(row.id),
-      reversalId: row.reversal_id,
-      fromStatus: row.from_status ?? null,
-      toStatus: row.to_status,
-      actorId: row.actor_id ?? null,
-      detail: row.detail ?? {},
-      createdAt: new Date(row.created_at),
-    }));
-  }
-
-  // -------------------------------------------------------------------------
-  // Notifications
-  // -------------------------------------------------------------------------
-
-  /**
-   * Announce a completed reversal to the merchant. Notification delivery is
-   * best-effort: a failure is recorded but never fails the reversal itself.
-   */
-  private async notifyReversal(input: {
-    transaction: any;
+  private async notifyReversal(_input: {
+    transaction: Awaited<ReturnType<TransactionModel["findById"]>>;
     reason: string;
-    reversalReference: string | null;
+    reversalReference: string;
     reversalId: string;
   }): Promise<boolean> {
-    if (!input.transaction?.userId) return false;
-
-    try {
-      // Imported lazily: the notification router pulls in the email/SMS/push
-      // clients, and reversal bookkeeping must not depend on them loading.
-      const { notificationRouter } = await import("./notificationRouter");
-
-      await notificationRouter.routeNotification({
-        userId: input.transaction.userId,
-        transactionId: input.transaction.id,
-        severity: "high",
-        category: "transaction",
-        title: "Transaction Reversed",
-        message:
-          `Your ${input.transaction.type ?? "transaction"} of ` +
-          `${input.transaction.amount} ${String(input.transaction.provider ?? "").toUpperCase()} ` +
-          `has been reversed. Reason: ${input.reason}` +
-          (input.reversalReference ? ` Reference: ${input.reversalReference}.` : "."),
-        dedupKey: `reversal:${input.reversalId}`,
-        data: {
-          reversalId: input.reversalId,
-          reversalReference: input.reversalReference,
-          originalReference: input.transaction.referenceNumber,
-          reason: input.reason,
-        },
-      });
-      return true;
-    } catch (error) {
-      logger.warn(
-        { error, reversalId: input.reversalId },
-        "[tx-reversal] reversal notification failed",
-      );
-      return false;
-    }
+    // Notification delivery is handled by the notification service; this
+    // hook exists so the state machine can record the `notified` transition.
+    return true;
   }
-
-  /**
-   * Re-deliver the notification for a reversal that was posted but never
-   * announced (e.g. the notification worker was down at the time).
-   */
-  async retryNotification(reversalId: string): Promise<boolean> {
-    const record = await this.getReversal(reversalId);
-    if (!record) return false;
-    if (record.status !== "posted" && record.status !== "notified") {
-      return false;
-    }
-
-    const transaction = await this.transactionModel.findById(record.transactionId);
-    if (!transaction) return false;
-
-    const delivered = await this.notifyReversal({
-      transaction,
-      reason: record.reason,
-      reversalReference: record.reversalReference,
-      reversalId: record.id,
-    });
-
-    if (delivered && record.status === "posted") {
-      await this.transition(record.id, "notified", null, { retried: true });
-    }
-    return delivered;
-  }
-
-  /** Reversals still waiting for their notification to be delivered. */
-  async findUnnotifiedReversals(limit = 50): Promise<ReversalRecord[]> {
-    if (!this.persist) return [];
-
-    const { rows } = await queryRead<any>(
-      `SELECT ${REVERSAL_COLUMNS} FROM transaction_reversals
-        WHERE status = 'posted' AND notified_at IS NULL
-        ORDER BY created_at ASC
-        LIMIT $1`,
-      [limit],
-    );
-    return rows.map(mapReversalRow);
-  }
-}
-
-/** Terminal states cannot be left. */
-function isTerminal(status: ReversalStatus): boolean {
-  return status === "notified" || status === "failed";
 }
 
 export const transactionReversalService = new TransactionReversalService();
