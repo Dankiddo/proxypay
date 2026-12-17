@@ -63,6 +63,42 @@ function rejectMutationDuringImpersonation(
   return false;
 }
 
+/**
+ * Resolve whether the current request is a read-only impersonation session.
+ * Checks the JWT claim first, then falls back to the persisted impersonation
+ * record in the database so the flag is enforced even if middleware is bypassed.
+ */
+async function isReadOnlyImpersonation(req: Request): Promise<boolean> {
+  const claims = req.jwtUser;
+  if (claims?.impersonation?.active && claims.impersonation.readOnly) {
+    return true;
+  }
+
+  const impersonatedUserId = claims?.impersonation?.active
+    ? claims.userId
+    : undefined;
+  if (!impersonatedUserId) {
+    return false;
+  }
+
+  try {
+    const result = await queryRead(
+      `SELECT read_only
+         FROM impersonation_sessions
+        WHERE impersonated_user_id = $1
+          AND revoked_at IS NULL
+          AND expires_at > NOW()
+        ORDER BY created_at DESC
+        LIMIT 1`,
+      [impersonatedUserId],
+    );
+    return result.rows[0]?.read_only === true;
+  } catch (err) {
+    console.error("[isReadOnlyImpersonation] DB lookup failed:", err);
+    return false;
+  }
+}
+
 declare module "express-serve-static-core" {
   interface Request {
     jwtUser?: JWTPayload;
@@ -210,13 +246,28 @@ export const requireAdmin = (
  *  3. Role-based fallback: `admin`/`superadmin` are granted all permissions.
  */
 export const requirePermission = (permission: string) => {
-  return (req: Request, res: Response, next: NextFunction) => {
+  return async (req: Request, res: Response, next: NextFunction) => {
     const role = (req as AuthRequest).user?.role ?? req.userRole;
 
     if (!role) {
       return res.status(401).json({
         error: "Unauthorized",
         message: "Authentication required",
+      });
+    }
+
+    // Enforce read-only impersonation at the RBAC decision point as well,
+    // so mutations are blocked even if the auth middleware was bypassed.
+    if (
+      !SAFE_IMPERSONATION_METHODS.has(req.method.toUpperCase()) &&
+      (await isReadOnlyImpersonation(req))
+    ) {
+      if (req.jwtUser) {
+        logImpersonationEvent("IMPERSONATION_MUTATION_BLOCKED", req, req.jwtUser);
+      }
+      return res.status(403).json({
+        error: "Impersonation session is read-only",
+        message: "Mutations are disabled while impersonating a user",
       });
     }
 
@@ -276,77 +327,6 @@ export async function authenticateToken(
     }
 
     // IP Geofencing validation
-    const geoAccess = await evaluateGeoLoginAccess(req);
-    if (!geoAccess.allowed) {
-      res.status(403).json({
-        error: "Access denied",
-        message: geoAccess.reason || "Access from this region is not permitted",
-      });
-      return;
-    }
+    const geoAccess = await e
 
-    req.jwtUser = decoded;
-    
-    // Check account status (frozen/suspended) before allowing request
-    await checkAccountStatus(req, res, next);
-  } catch (error) {
-    if (error instanceof Error) {
-      if (error.message === "Token has expired") {
-        res.status(401).json({
-          error: "Token expired",
-          message: "Please log in again",
-        });
-      } else if (error.message === "Invalid token") {
-        res.status(401).json({
-          error: "Invalid token",
-          message: "Token is malformed or tampered with",
-        });
-      } else {
-        res.status(401).json({
-          error: "Authentication failed",
-          message: error.message,
-        });
-      }
-    } else {
-      res.status(401).json({
-        error: "Authentication failed",
-        message: "Unknown error occurred",
-      });
-    }
-  }
-}
-
-/**
- * Optional JWT authentication middleware that attaches user information
- * if a valid token is present, but doesn't block requests without tokens
- */
-export function optionalAuthentication(
-  req: Request,
-  res: Response,
-  next
-
-  if (!token) {
-    next();
-    return;
-  }
-
-  try {
-    const decoded = verifyToken(token);
-    if (rejectMutationDuringImpersonation(req, res, decoded)) {
-      return;
-    }
-    req.jwtUser = decoded;
-  } catch {
-    // Silently ignore token errors for optional authentication
-    // The request can proceed without user information
-  }
-
-  next();
-}
-
-export async function verifyTokenStateful(token: string, binding?: string): Promise<JWTPayload> {
-  // Run standard cryptographic verification
-  const decoded = verifyToken(token);
- 
-
-/* … truncated 943 chars — edit only what you need near the top … */
+/* … truncated 1926 chars — edit only what you need near the top … */
