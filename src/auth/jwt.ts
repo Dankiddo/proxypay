@@ -1,4 +1,3 @@
-
 import jwt from "jsonwebtoken";
 import dotenv from "dotenv";
 import crypto from "crypto";
@@ -178,7 +177,10 @@ export function generateToken(
 }
 
 export function createSessionBinding(deviceId?: string, userAgent?: string): string {
-  return crypto.createHash("sha256").update(`${deviceId ?? ""}:${userAgent ?? ""}`).digest("hex");
+  if (!deviceId || !userAgent) {
+    throw new Error("Device ID and User-Agent required for session binding");
+  }
+  return crypto.createHash("sha256").update(`${deviceId}:${userAgent}`).digest("hex");
 }
 
 const sessionKey = (sessionId: string) => `jwt:session:${sessionId}`;
@@ -232,17 +234,6 @@ export async function generateRefreshToken(
   const token = jwt.sign(payload, signingKey.secret, {
     expiresIn: REFRESH_TOKEN_EXPIRES_IN,
     keyid: signingKey.keyId,
-  });
-  await refreshTokenFamilyModel.create({ user_id: userId, family_id: famId, token, parent_token: parentTokenId });
-  return token;
-}
+  
 
-
-/**
- * Verifies a JWT token and returns the decoded payload.
- *
- * Key rotation is supported: the `kid` header is read from the token and used
- * to look up the matching secret in the keystore.  During a rotation window
- * both the new and t
-
-/* … truncated 3382 chars — edit only what you need near the top … */
+/* … truncated 452 chars — edit only what you need near the top … */
