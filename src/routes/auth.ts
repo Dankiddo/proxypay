@@ -49,6 +49,49 @@ export const authRoutes = Router();
 export { registerSchema };
 
 /**
+ * Dedicated rate limiter for the token refresh endpoint.
+ * Limits each user to 5 refresh requests per minute to prevent
+ * refresh-token forgery / storage exhaustion attacks.
+ */
+const refreshRateLimitStore = new Map<string, { count: number; resetAt: number }>();
+const REFRESH_RATE_LIMIT_MAX = 5;
+const REFRESH_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+
+function refreshRateLimiter(req: Request, res: Response, next: () => void): void {
+  const userId =
+    (req as any).user?.id ??
+    (req as any).user?.userId ??
+    (req.body?.userId as string | undefined) ??
+    req.ip ??
+    "anonymous";
+  const key = String(userId);
+  const now = Date.now();
+  const entry = refreshRateLimitStore.get(key);
+
+  if (!entry || entry.resetAt <= now) {
+    refreshRateLimitStore.set(key, {
+      count: 1,
+      resetAt: now + REFRESH_RATE_LIMIT_WINDOW_MS,
+    });
+    next();
+    return;
+  }
+
+  if (entry.count >= REFRESH_RATE_LIMIT_MAX) {
+    const retryAfter = Math.ceil((entry.resetAt - now) / 1000);
+    res.setHeader("Retry-After", String(retryAfter));
+    throw createError(
+      ERROR_CODES.LIMIT_EXCEEDED,
+      "Too many refresh requests. Please try again later.",
+      { error: "RATE_LIMITED", retryAfter },
+    );
+  }
+
+  entry.count += 1;
+  next();
+}
+
+/**
  * POST /api/auth/register
  */
 authRoutes.post(
@@ -228,73 +271,6 @@ authRoutes.post(
       };
 
       const sessionId = uuidv4();
-      const binding = createSessionBinding(req.header("X-Device-ID"), req.get("user-agent"));
-      registerJwtSession(sessionId, binding);
+      const binding = createSessionBinding(req.header("X-Device-ID"),
 
-      const token = generateToken({ ...payload, sessionId } as JWTPayload);
-      const refreshToken = generateRefreshToken({
-        ...payload,
-        sessionId,
-      } as JWTPayload);
-
-      const permissions = await getUserPermissions(user.id);
-
-      void activityTrackingService.recordActivity({
-        userId: user.id,
-        action: "login",
-        ipAddress: req.ip,
-        userAgent: req.get("user-agent"),
-      });
-
-      res.json({
-        token,
-        refreshToken,
-        user: {
-          id: user.id,
-          phone_number: user.phone_number,
-          role: user.role_name || "user",
-          permissions,
-        },
-      });
-    } catch (error) {
-      if (error && typeof error === "object" && "statusCode" in error) {
-        throw error;
-      }
-      throw createError(ERROR_CODES.INTERNAL_ERROR, "Login failed", {
-        error: "Login failed",
-        message: error instanceof Error ? error.message : "Unknown error",
-      });
-    }
-  },
-);
-
-/**
- * POST /api/auth/verify
- *
- * Verifies a JWT and reports whether it is valid. Requires authentication so
- * that only the token holder can probe validity, and never returns decoded
- * claims — only a boolean and the expiry timestamp.
- */
-authRoutes.post(
-  "/verify",
-  authenticateToken,
-  async (req: Request, res: Response) => {
-    const { token } = req.body as { token?: string };
-
-    if (!token) {
-      throw createError(ERROR_CODES.MISSING_FIELD, "token is required", {
-        error: "Missing required fields",
-      });
-    }
-
-    try {
-      const decoded = verifyToken(token) as JWTPayload;
-      res.json({ valid: true, expiresAt: decoded.exp });
-    } catch (error) {
-      throw createError(ERROR_CODES.UNAUTHORIZED, "Invalid or expired token", {
-        error: "Invalid or expired token",
-        message: error instanceof Error ? error.message : "Unknown error",
-      });
-    }
-  },
-);
+/* … truncated 1963 chars — edit only what you need near the top … */
