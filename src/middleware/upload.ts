@@ -11,9 +11,15 @@ import { KYC_DOCUMENT_UPLOAD_LIMITS } from "../config/uploadLimits";
 const ALLOWED_MIME_TYPES = [...KYC_DOCUMENT_UPLOAD_LIMITS.allowedMimeTypes];
 
 /**
- * Maximum file size for KYC documents (5MB)
+ * Maximum file size for KYC documents (5 MB)
  */
 const MAX_FILE_SIZE = KYC_DOCUMENT_UPLOAD_LIMITS.maxFileSizeBytes;
+
+/**
+ * Maximum file size for general uploads (10 MB).
+ * Rejects oversized uploads to protect disk/memory from abuse.
+ */
+const MAX_UPLOAD_FILE_SIZE = 10 * 1024 * 1024;
 
 /**
  * File filter to validate file types
@@ -66,7 +72,7 @@ export const upload = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: MAX_FILE_SIZE,
+    fileSize: MAX_UPLOAD_FILE_SIZE,
     files: 10, // Increased to allow multiple standard and custom files per request
     fields: 25,
     fieldSize: 64 * 1024,
