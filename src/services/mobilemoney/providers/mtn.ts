@@ -1,4 +1,4 @@
-import axios from "axios";
+import axios, { AxiosRequestConfig, AxiosResponse } from "axios";
 import { randomUUID } from "crypto";
 import logger from "../../../utils/logger";
 import { maskPII } from "../../../utils/masking";
@@ -39,19 +39,74 @@ export class MTNProvider {
     }
   }
 
-  private async getAccessToken(): Promise<string> {
-    const response = await axios.post(
-      `${this.baseUrl}/collection/token/`,
-      undefined,
-      {
-        headers: {
-          Authorization:
-            "Basic " +
-            Buffer.from(`${this.apiKey}:${this.apiSecret}`).toString("base64"),
-          "Ocp-Apim-Subscription-Key": this.subscriptionKey,
-        },
-      },
+  // ------------------------------------------------------------------
+  // HTTP with timeout + retry for transient failures.
+  // ------------------------------------------------------------------
+
+  private static readonly HTTP_TIMEOUT_MS = 10000;
+  private static readonly MAX_RETRIES = 3;
+  private static readonly RETRY_BASE_DELAY_MS = 500;
+
+  private static sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private static isTransientError(error: any): boolean {
+    if (error?.response?.status) {
+      const status = error.response.status;
+      return status >= 500 || status === 429;
+    }
+    const code = error?.code;
+    return (
+      code === "ECONNREFUSED" ||
+      code === "ETIMEDOUT" ||
+      code === "ENOTFOUND" ||
+      code === "ECONNRESET" ||
+      code === "EAI_AGAIN" ||
+      code === "ESOCKETTIMEOUT" ||
+      /timeout/i.test(error?.message ?? "")
     );
+  }
+
+  /**
+   * Issues an axios request with a hard timeout and automatic retries for
+   * transient failures (network errors, timeouts, 5xx, 429). The caller
+   * receives the full AxiosResponse so `status` and `data` stay available.
+   */
+  private async axiosRequest<T>(
+    config: AxiosRequestConfig,
+    attempt = 1,
+  ): Promise<AxiosResponse<T>> {
+    try {
+      return await axios.request<T>({
+        ...config,
+        timeout: MTNProvider.HTTP_TIMEOUT_MS,
+      });
+    } catch (error: any) {
+      if (
+        attempt < MTNProvider.MAX_RETRIES &&
+        MTNProvider.isTransientError(error)
+      ) {
+        await MTNProvider.sleep(
+          MTNProvider.RETRY_BASE_DELAY_MS * attempt,
+        );
+        return this.axiosRequest(config, attempt + 1);
+      }
+      throw error;
+    }
+  }
+
+  private async getAccessToken(): Promise<string> {
+    const response = await this.axiosRequest<{ access_token?: string }>({
+      method: "POST",
+      url: `${this.baseUrl}/collection/token/`,
+      headers: {
+        Authorization:
+          "Basic " +
+          Buffer.from(`${this.apiKey}:${this.apiSecret}`).toString("base64"),
+        "Ocp-Apim-Subscription-Key": this.subscriptionKey,
+      },
+    });
 
     const token = response.data?.access_token;
     if (!token || typeof token !== "string") {
@@ -87,16 +142,15 @@ export class MTNProvider {
   async getOperationalBalance() {
     try {
       const token = await this.getAccessToken();
-      const response = await axios.get<MtnBalanceResponse>(
-        `${this.baseUrl}/disbursement/v1_0/account/balance`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Ocp-Apim-Subscription-Key": this.subscriptionKey,
-            "X-Target-Environment": this.environment,
-          },
+      const response = await this.axiosRequest<MtnBalanceResponse>({
+        method: "GET",
+        url: `${this.baseUrl}/disbursement/v1_0/account/balance`,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Ocp-Apim-Subscription-Key": this.subscriptionKey,
+          "X-Target-Environment": this.environment,
         },
-      );
+      });
 
       const availableRaw =
         response.data.availableBalance ?? response.data.balance ?? 0;
@@ -131,9 +185,10 @@ export class MTNProvider {
     const startTime = Date.now();
 
     try {
-      const response = await axios.post(
-        `${this.baseUrl}/collection/v1_0/requesttopay`,
-        {
+      const response = await this.axiosRequest<unknown>({
+        method: "POST",
+        url: `${this.baseUrl}/collection/v1_0/requesttopay`,
+        data: {
           amount,
           currency: "EUR",
           externalId: randomUUID(),
@@ -141,13 +196,11 @@ export class MTNProvider {
           payerMessage: "Payment for Stellar deposit",
           payeeNote: "Deposit",
         },
-        {
-          headers: {
-            "Ocp-Apim-Subscription-Key": this.subscriptionKey,
-            "X-Target-Environment": "sandbox",
-          },
+        headers: {
+          "Ocp-Apim-Subscription-Key": this.subscriptionKey,
+          "X-Target-Environment": "sandbox",
         },
-      );
+      });
 
       const duration = Date.now() - startTime;
       log.info(
@@ -188,9 +241,10 @@ export class MTNProvider {
       const payoutReference = `PAYOUT-${randomUUID()}`;
 
       // MTN disbursement single payout API endpoint
-      const response = await axios.post(
-        `${this.baseUrl}/disbursement/v1_0/transfer`,
-        {
+      const response = await this.axiosRequest<unknown>({
+        method: "POST",
+        url: `${this.baseUrl}/disbursement/v1_0/transfer`,
+        data: {
           amount,
           currency: "XAF",
           externalId: payoutReference,
@@ -201,15 +255,13 @@ export class MTNProvider {
           payerMessage: "Payout transfer",
           payeeNote: "Transfer",
         },
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Ocp-Apim-Subscription-Key": this.subscriptionKey,
-            "X-Target-Environment": this.environment,
-            "Content-Type": "application/json",
-          },
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Ocp-Apim-Subscription-Key": this.subscriptionKey,
+          "X-Target-Environment": this.environment,
+          "Content-Type": "application/json",
         },
-      );
+      });
 
       const duration = Date.now() - startTime;
       const status = String(response.data?.status ?? "").toUpperCase();
@@ -316,9 +368,10 @@ export class MTNProvider {
       const batchReference = `BATCH-${randomUUID()}`;
 
       // MTN disbursement batch API endpoint
-      const response = await axios.post(
-        `${this.baseUrl}/disbursement/v2_0/batch-payout`,
-        {
+      const response = await this.axiosRequest<unknown>({
+        method: "POST",
+        url: `${this.baseUrl}/disbursement/v2_0/batch-payout`,
+        data: {
           batchReference,
           items: items.map((item) => ({
             referenceId: item.referenceId,
@@ -330,15 +383,13 @@ export class MTNProvider {
             },
           })),
         },
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Ocp-Apim-Subscription-Key": this.subscriptionKey,
-            "X-Target-Environment": this.environment,
-            "Content-Type": "application/json",
-          },
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Ocp-Apim-Subscription-Key": this.subscriptionKey,
+          "X-Target-Environment": this.environment,
+          "Content-Type": "application/json",
         },
-      );
+      });
 
       const duration = Date.now() - startTime;
 
@@ -425,16 +476,15 @@ export class MTNProvider {
   ): Promise<{ status: "completed" | "failed" | "pending" | "unknown" }> {
     try {
       const token = await this.getAccessToken();
-      const response = await axios.get(
-        `${this.baseUrl}/collection/v1_0/requesttopay/${encodeURIComponent(referenceId)}`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Ocp-Apim-Subscription-Key": this.subscriptionKey,
-            "X-Target-Environment": this.environment,
-          },
+      const response = await this.axiosRequest<unknown>({
+        method: "GET",
+        url: `${this.baseUrl}/collection/v1_0/requesttopay/${encodeURIComponent(referenceId)}`,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Ocp-Apim-Subscription-Key": this.subscriptionKey,
+          "X-Target-Environment": this.environment,
         },
-      );
+      });
       const providerStatus = String(response.data?.status ?? "").toUpperCase();
       if (providerStatus === "SUCCESSFUL") return { status: "completed" };
       if (providerStatus === "FAILED") return { status: "failed" };
