@@ -42,22 +42,44 @@ const CACHE_KEY_PREFIX = "fee_config:";
 const ACTIVE_CONFIG_KEY = "fee_config:active";
 const CACHE_TTL = 3600; // 1 hour
 
+function validateFeeBounds(feeMinimum: number, feeMaximum: number): void {
+  const minimum = new Decimal(feeMinimum);
+  const maximum = new Decimal(feeMaximum);
+
+  if (
+    !minimum.isFinite() ||
+    !maximum.isFinite() ||
+    minimum.isNegative() ||
+    maximum.isNegative()
+  ) {
+    throw new Error("Fee bounds must be finite and non-negative");
+  }
+
+  if (minimum.greaterThan(maximum)) {
+    throw new Error("feeMinimum must be <= feeMaximum");
+  }
+}
+
 export class FeeService {
   /**
    * Calculate fee using active configuration
    * ISSUE 4 FIX: Use Decimal for precise financial calculations instead of parseFloat
    */
   async calculateFee(amount: number): Promise<FeeResult> {
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw new Error("Amount must be a finite, non-negative number");
+    }
+
     const config = await this.getActiveConfiguration();
     
     // Convert to Decimal for precision
     const amountDec = new Decimal(amount);
     const percentDec = new Decimal(config.feePercentage).dividedBy(100);
     
-    let fee = amountDec.times(percentDec);
-    
-    if (fee.lessThan(config.feeMinimum)) fee = new Decimal(config.feeMinimum);
-    if (fee.greaterThan(config.feeMaximum)) fee = new Decimal(config.feeMaximum);
+    let fee = Decimal.max(
+      config.feeMinimum,
+      Decimal.min(amountDec.times(percentDec), config.feeMaximum),
+    );
 
     // Round to 2 decimal places (cents)
     fee = fee.toDecimalPlaces(2);
@@ -77,6 +99,7 @@ export class FeeService {
     // Try cache first
     const cached = await layeredCache.get<FeeConfiguration>(ACTIVE_CONFIG_KEY);
     if (cached) {
+      validateFeeBounds(cached.feeMinimum, cached.feeMaximum);
       return cached;
     }
 
@@ -106,6 +129,7 @@ export class FeeService {
     }
 
     const config = result.rows[0];
+    validateFeeBounds(config.feeMinimum, config.feeMaximum);
     
     // Cache the result
     await layeredCache.set(ACTIVE_CONFIG_KEY, config, CACHE_TTL);
@@ -186,6 +210,8 @@ export class FeeService {
     data: CreateFeeConfigRequest, 
     createdBy: string
   ): Promise<FeeConfiguration> {
+    validateFeeBounds(data.feeMinimum, data.feeMaximum);
+
     const query = `
       INSERT INTO fee_configurations (
         name, description, fee_percentage, fee_minimum, fee_maximum, created_by, updated_by
@@ -235,6 +261,11 @@ export class FeeService {
     if (!oldConfig) {
       return null;
     }
+
+    validateFeeBounds(
+      data.feeMinimum ?? oldConfig.feeMinimum,
+      data.feeMaximum ?? oldConfig.feeMaximum,
+    );
 
     const updateFields: string[] = [];
     const values: any[] = [];
