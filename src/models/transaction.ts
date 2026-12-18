@@ -1,4 +1,5 @@
 import { queryRead, queryWrite } from "../config/database";
+import type { PoolClient } from "pg";
 import { generateReferenceNumber } from "../utils/referenceGenerator";
 import { decodeTransactionCursor } from "../utils/transactionCursor";
 import { encrypt, decrypt, hashSearchValue } from "../utils/encryption";
@@ -246,6 +247,7 @@ const TRANSACTION_SELECT_COLUMNS = `
   provider_reference AS "providerReference",
   type,
   amount::text AS amount,
+  fee_amount::text AS "feeAmount",
   phone_number AS "phoneNumber",
   provider,
   stellar_address AS "stellarAddress",
@@ -300,6 +302,7 @@ export function mapTransactionRow(row: any): any {
     referenceNumber: row.referenceNumber,
     type: row.type,
     amount: String(row.amount),
+    feeAmount: String(row.feeAmount ?? "0"),
     phoneNumber: decrypt(row.phoneNumber),
     provider: row.provider,
     stellarAddress: decrypt(row.stellarAddress),
@@ -410,44 +413,47 @@ export class TransactionModel {
     };
   }
 
-  async create(data: any) {
+  async create(data: any, client?: PoolClient) {
     validateTags(data.tags ?? []);
     const metadata = validateMetadata(data.metadata);
     const ref = await generateReferenceNumber();
 
-    const result = await queryWrite(
+    const insertQuery =
       `INSERT INTO transactions (
-        reference_number, provider_reference, type, amount, currency,
+        reference_number, provider_reference, type, amount, fee_amount, currency,
         original_amount, converted_amount, phone_number, provider,
         phone_search_tokens, stellar_address, status, tags, notes, user_id,
         idempotency_key, idempotency_expires_at, metadata, location_metadata,
         notes_search_tokens
       ) VALUES (
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20
-      ) RETURNING *`,
-      [
-        ref,
-        data.providerReference ?? null,
-        data.type,
-        data.amount,
-        data.currency ?? "USD",
-        data.originalAmount ?? data.amount,
-        data.convertedAmount ?? null,
-        encrypt(data.phoneNumber),
-        data.provider,
-        phoneSearchTokens(data.phoneNumber),
-        encrypt(data.stellarAddress), // ✅ FIXED BUG HERE
-        data.status,
-        data.tags ?? [],
-        encrypt(data.notes ?? null),
-        data.userId ?? null,
-        data.idempotencyKey ?? null,
-        data.idempotencyExpiresAt ?? null,
-        JSON.stringify(metadata),
-        data.locationMetadata ? JSON.stringify(data.locationMetadata) : null,
-        notesSearchTokens(data.notes),
-      ],
-    );
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21
+      ) RETURNING ${TRANSACTION_SELECT_COLUMNS}`;
+    const values = [
+      ref,
+      data.providerReference ?? null,
+      data.type,
+      data.amount,
+      data.fee ?? 0,
+      data.currency ?? "USD",
+      data.originalAmount ?? data.amount,
+      data.convertedAmount ?? null,
+      encrypt(data.phoneNumber),
+      data.provider,
+      phoneSearchTokens(data.phoneNumber),
+      encrypt(data.stellarAddress),
+      data.status,
+      data.tags ?? [],
+      encrypt(data.notes ?? null),
+      data.userId ?? null,
+      data.idempotencyKey ?? null,
+      data.idempotencyExpiresAt ?? null,
+      JSON.stringify(metadata),
+      data.locationMetadata ? JSON.stringify(data.locationMetadata) : null,
+      notesSearchTokens(data.notes),
+    ];
+    const result = client
+      ? await client.query(insertQuery, values)
+      : await queryWrite(insertQuery, values);
 
     const transaction = mapTransactionRow(result.rows[0]);
 

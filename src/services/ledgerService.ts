@@ -202,6 +202,16 @@ export class LedgerService {
       throw new Error(`Transaction not balanced: debits=${totalDebits} credits=${totalCredits}`);
     }
 
+    const accountCodes = [...new Set(entries.map((entry) => entry.account_code))];
+    await client.query(
+      `SELECT id
+       FROM accounts
+       WHERE code = ANY($1::varchar[]) AND is_active = true
+       ORDER BY id
+       FOR UPDATE`,
+      [accountCodes],
+    );
+
     const result = await client.query(
       `SELECT * FROM post_transaction($1, $2, $3, $4, $5)`,
       [

@@ -59,9 +59,9 @@ export class FeeService {
     if (fee.lessThan(config.feeMinimum)) fee = new Decimal(config.feeMinimum);
     if (fee.greaterThan(config.feeMaximum)) fee = new Decimal(config.feeMaximum);
 
-    // Round to 2 decimal places (cents)
-    fee = fee.toDecimalPlaces(2);
-    const total = amountDec.plus(fee).toDecimalPlaces(2);
+    // Use banker's rounding when rounding to 2 decimal places (cents).
+    fee = fee.toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN);
+    const total = amountDec.plus(fee).toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN);
 
     return {
       fee: fee.toNumber(),
