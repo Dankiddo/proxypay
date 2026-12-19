@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from "express";
 import { UAParser } from "ua-parser-js";
 import logger, { childLogger } from "../utils/logger";
+import { maskPIIDeep } from "../utils/masking";
 
 /**
  * Request pathname without query string (avoids logging ?api_key=…, ?token=…, etc.).
@@ -56,12 +57,28 @@ function parseUserAgent(uaString: string | undefined): ParsedUserAgent {
 }
 
 /**
+ * Returns true when the path belongs to a payment or transaction route.
+ * Used to gate compliance-level body logging.
+ */
+function isPaymentRoute(path: string): boolean {
+  return (
+    path.includes("/transactions") ||
+    path.includes("/deposit") ||
+    path.includes("/withdraw") ||
+    path.includes("/payment")
+  );
+}
+
+/**
  * Logs each completed HTTP request. Uses pathname only (no query string),
  * and does not log headers or body, so API keys, tokens, and secrets in
  * URLs or payloads are not written to logs.
  *
  * User-Agent is parsed for analytics (browser/device) but no IP addresses,
  * cookies, or auth tokens are captured.
+ *
+ * For payment/transaction routes, the request body is logged with PII masked
+ * to satisfy compliance auditing requirements.
  */
 export function requestLogger(
   req: Request,
@@ -86,10 +103,12 @@ export function requestLogger(
 
     const reqLogger = traceId ? childLogger(traceId) : logger;
 
-    reqLogger.info({
+    const path = loggedPath(req);
+
+    const logEntry: Record<string, unknown> = {
       event: { dataset: "http.request" },
       method: req.method,
-      path: loggedPath(req),
+      path,
       statusCode: res.statusCode,
       responseTimeMs: Math.round(responseTimeMs * 1000) / 1000,
       http: {
@@ -97,11 +116,63 @@ export function requestLogger(
         response: { status_code: res.statusCode },
       },
       userAgent: parseUserAgent(req.headers["user-agent"]),
-    });
+    };
+
+    // For payment/transaction routes, log masked transaction fields for
+    // compliance auditing. Only a safe subset of fields is captured.
+    if (isPaymentRoute(path) && req.body) {
+      const rawContext = {
+        userId: req.body?.userId,
+        amount: req.body?.amount,
+        currency: req.body?.currency,
+        provider: req.body?.provider,
+        type: req.body?.type,
+      };
+      logEntry.transactionContext = maskPIIDeep(rawContext);
+    }
+
+    reqLogger.info(logEntry);
   };
 
   res.on("finish", writeLog);
   res.on("close", writeLog);
 
   next();
+}
+
+/**
+ * Logs a structured compliance audit event for a financial transaction.
+ * All fields are masked before writing so PII never appears in audit logs.
+ *
+ * @example
+ * transactionAuditLogger({
+ *   requestId: req.id,
+ *   userId: payload.userId,
+ *   amount: payload.amount,
+ *   currency: payload.currency,
+ *   status: 'completed',
+ * });
+ */
+export function transactionAuditLogger(event: {
+  requestId?: string;
+  userId?: string;
+  amount?: number;
+  currency?: string;
+  status?: string;
+  path?: string;
+  method?: string;
+}): void {
+  const masked = maskPIIDeep(event) as typeof event;
+
+  logger.info({
+    event: { dataset: "transaction.audit" },
+    requestId: masked.requestId,
+    userId: masked.userId,
+    amount: masked.amount,
+    currency: masked.currency,
+    status: masked.status,
+    path: masked.path,
+    method: masked.method,
+    timestamp: new Date().toISOString(),
+  });
 }
