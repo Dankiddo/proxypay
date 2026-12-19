@@ -1,3 +1,4 @@
+import "dotenv/config";
 import { executeWithCircuitBreaker } from "../../utils/circuitBreaker";
 import {
   providerFailoverAlerts,
@@ -7,6 +8,14 @@ import {
 } from "../../utils/metrics";
 import logger from "../../utils/logger";
 import { enqueueProviderCall } from "./providerThrottle";
+import {
+  assertProviderConfigured,
+  validateProviderConfiguration,
+} from "./providers/configValidation";
+
+// Runs when the module loads, so the API server and the standalone worker both
+// refuse to start with an incomplete provider configuration.
+validateProviderConfiguration();
 
 export type ProviderTransactionStatus =
   | "completed"
@@ -75,24 +84,43 @@ class ThrottledMobileMoneyService extends BaseMobileMoneyService {
     );
   }
 
-  initiatePayment(provider: string, phoneNumber: string, amount: string) {
+  /** Also covers backup providers, which the base class resolves through here. */
+  async getProviderOrThrow(providerKey: string): Promise<MobileMoneyProvider> {
+    if (!this.providers.has(providerKey)) {
+      assertProviderConfigured(providerKey);
+    }
+    return super.getProviderOrThrow(providerKey);
+  }
+
+  /** Throttled calls bypass getProviderOrThrow, so check before queueing them. */
+  private assertCanEnqueue(provider: string): void {
+    // Sandbox mode blocks external providers itself, with its own error.
+    if (process.env.IS_SANDBOX !== "true") {
+      assertProviderConfigured(provider);
+    }
+  }
+
+  async initiatePayment(provider: string, phoneNumber: string, amount: string) {
     if (!this.shouldThrottle(provider)) {
       return super.initiatePayment(provider, phoneNumber, amount);
     }
+    this.assertCanEnqueue(provider);
     return enqueueProviderCall({ operation: "payment", provider, phoneNumber, amount });
   }
 
-  sendPayout(provider: string, phoneNumber: string, amount: string) {
+  async sendPayout(provider: string, phoneNumber: string, amount: string) {
     if (!this.shouldThrottle(provider)) {
       return super.sendPayout(provider, phoneNumber, amount);
     }
+    this.assertCanEnqueue(provider);
     return enqueueProviderCall({ operation: "payout", provider, phoneNumber, amount });
   }
 
-  sendBatchPayout(provider: string, items: BatchPayoutItem[]) {
+  async sendBatchPayout(provider: string, items: BatchPayoutItem[]) {
     if (!this.shouldThrottle(provider)) {
       return super.sendBatchPayout(provider, items);
     }
+    this.assertCanEnqueue(provider);
     return enqueueProviderCall({ operation: "batchPayout", provider, items });
   }
 }
