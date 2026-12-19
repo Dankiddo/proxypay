@@ -116,7 +116,15 @@ export class MTNProvider {
           currency: response.data.currency || "XAF",
         },
       };
-    } catch (error) {
+    } catch (error: any) {
+      // Log the error without leaking raw provider data; mask PII defensively.
+      logger.error(
+        maskPII({
+          error: error?.message ?? String(error),
+          status: error?.response?.status,
+        }),
+        "MTN: Failed to retrieve operational balance",
+      );
       return { success: false, error };
     }
   }

@@ -4,27 +4,31 @@ import crypto from "crypto";
 import path from "path";
 import sharp from "sharp";
 import { KYC_DOCUMENT_UPLOAD_LIMITS } from "../config/uploadLimits";
+import logger from "../utils/logger";
 
 /**
  * Allowed file types for KYC documents
  */
 const ALLOWED_MIME_TYPES = [...KYC_DOCUMENT_UPLOAD_LIMITS.allowedMimeTypes];
 
-/**
- * Maximum file size for KYC documents (5MB)
- */
-const MAX_FILE_SIZE = KYC_DOCUMENT_UPLOAD_LIMITS.maxFileSizeBytes;
+/** Hard ceiling for the general-purpose upload instance (10 MB). */
+const GENERAL_MAX_FILE_SIZE = 10 * 1024 * 1024;
 
 /**
- * File filter to validate file types
+ * File filter to validate file types.
+ * Rejects files whose declared MIME type is not in the allowed list so
+ * oversized or disallowed uploads never reach memory storage.
  */
 const fileFilter = (
   req: Request,
   file: Express.Multer.File,
   cb: multer.FileFilterCallback,
 ) => {
-  // Accept file at middleware stage; route-level validation returns controlled errors.
-  cb(null, true);
+  if (ALLOWED_MIME_TYPES.includes(file.mimetype)) {
+    cb(null, true);
+  } else {
+    cb(new multer.MulterError("LIMIT_UNEXPECTED_FILE", file.fieldname));
+  }
 };
 
 /**
@@ -60,13 +64,15 @@ export const generateS3Key = (userId: string, filename: string): string => {
 const storage = multer.memoryStorage();
 
 /**
- * Multer upload middleware configuration
+ * Multer upload middleware configuration.
+ * Enforces a 10 MB per-file hard ceiling and MIME-type filtering so
+ * oversized uploads are rejected before they reach memory storage.
  */
 export const upload = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: MAX_FILE_SIZE,
+    fileSize: GENERAL_MAX_FILE_SIZE,
     files: 10, // Increased to allow multiple standard and custom files per request
     fields: 25,
     fieldSize: 64 * 1024,
@@ -129,7 +135,7 @@ export const handleKycUploadError = (
  * Error messages for upload validation
  */
 export const uploadErrorMessages = {
-  FILE_TOO_LARGE: `File size exceeds maximum limit of ${MAX_FILE_SIZE / (1024 * 1024)}MB`,
+  FILE_TOO_LARGE: `File size exceeds maximum limit of ${GENERAL_MAX_FILE_SIZE / (1024 * 1024)}MB`,
   INVALID_FILE_TYPE: `Invalid file type. Allowed types: ${ALLOWED_MIME_TYPES.join(", ")}`,
   NO_FILE_UPLOADED: "No file uploaded",
   UPLOAD_FAILED: "File upload failed",
@@ -178,7 +184,7 @@ export const optimizeProfileImage = async (
 
     next();
   } catch (error) {
-    console.error("Image optimization error:", error);
+    logger.error({ err: error }, "Image optimization error");
     res.status(500).json({ error: "Failed to optimize image before upload" });
   }
 };

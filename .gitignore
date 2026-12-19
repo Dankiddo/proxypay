@@ -95,3 +95,17 @@ pact/logs/
 *~
 .eslintcache
 .stylelintcache
+
+# Generated API / SDK artifacts (never commit auto-generated output)
+sdk/dist/
+sdk/generated/
+openapi-generated/
+
+# Pact generated files
+pacts/
+
+# Debug logs
+lerna-debug.log*
+
+# Compiled JS from TS source (use dist/ output only)
+**/*.js.map

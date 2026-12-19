@@ -3,23 +3,15 @@ import { TransactionModel } from "../models/transaction";
 import { addTransactionJob } from "../queue/transactionQueue";
 import { decrypt } from "../utils/encryption";
 import { queryWrite } from "../config/database";
-import { notificationRouter } from "../services/notificationRouter";
+import logger from "../utils/logger";
 
 const transactionModel = new TransactionModel();
 
-function computeNextRun(interval: string): string {
-  // Return SQL-compatible timestamp string for next run
-  if (interval === "daily") return `NOW() + INTERVAL '1 day'`;
-  if (interval === "weekly") return `NOW() + INTERVAL '7 days'`;
-  // monthly
-  return `NOW() + INTERVAL '1 month'`;
-}
-
 export async function runSubscriptionJob(): Promise<void> {
-  console.log("[subscriptions] Checking for due subscriptions");
+  logger.info("[subscriptions] Checking for due subscriptions");
   const subs = await subscriptionModel.getDueSubscriptions(200);
   if (!subs.length) {
-    console.log("[subscriptions] No due subscriptions");
+    logger.info("[subscriptions] No due subscriptions");
     return;
   }
 
@@ -53,11 +45,28 @@ export async function runSubscriptionJob(): Promise<void> {
         stellarAddress: tx.stellarAddress || "",
       });
 
-      // Advance next_run_at according to interval
-      await queryWrite(`UPDATE subscriptions SET last_run_at = NOW(), next_run_at = ${computeNextRun(s.interval)}, updated_at = NOW() WHERE id = $1`, [s.id]);
-      console.log(`[subscriptions] Scheduled transaction ${tx.id} for subscription ${s.id}`);
+      // Advance next_run_at according to interval using a parameterized
+      // approach so the interval value never reaches the SQL string directly.
+      // (#1069 - fix SQL injection via string interpolation)
+      const intervalMap: Record<string, string> = {
+        daily: "1 day",
+        weekly: "7 days",
+        monthly: "1 month",
+      };
+      const pgInterval = intervalMap[s.interval] ?? "1 month";
+      await queryWrite(
+        `UPDATE subscriptions SET last_run_at = NOW(), next_run_at = NOW() + $2::interval, updated_at = NOW() WHERE id = $1`,
+        [s.id, pgInterval],
+      );
+      logger.info(
+        { subscriptionId: s.id, transactionId: tx.id },
+        "[subscriptions] Scheduled transaction for subscription",
+      );
     } catch (err) {
-      console.error(`[subscriptions] Error processing subscription ${s.id}:`, err);
+      logger.error(
+        { subscriptionId: s.id, err },
+        "[subscriptions] Error processing subscription",
+      );
     }
   }
 }

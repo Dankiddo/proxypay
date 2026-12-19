@@ -1,11 +1,36 @@
 import { Router, Request, Response } from "express";
+import { z } from "zod";
 import { pushNotificationService, pushTokenModel, type PushToken } from "../services/push";
 import { GraphQLError } from "graphql";
+import logger from "../utils/logger";
 
 export interface RegisterPushTokenRequest {
   token: string;
   platform: "ios" | "android";
 }
+
+export interface PushTokenResponse {
+  id: string;
+  token: string;
+  platform: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Validation schemas — #1070: validate all request bodies against a schema
+// ---------------------------------------------------------------------------
+
+const registerTokenSchema = z.object({
+  token: z.string().min(1, "token is required").max(4096, "token is too long"),
+  platform: z.enum(["ios", "android"], {
+    errorMap: () => ({ message: "platform must be 'ios' or 'android'" }),
+  }),
+});
+
+const unregisterTokenSchema = z.object({
+  token: z.string().min(1, "token is required").max(4096, "token is too long"),
+});
 
 export interface PushTokenResponse {
   id: string;
@@ -57,21 +82,19 @@ export function createPushRouter(): Router {
   router.post("/register", async (req: Request, res: Response) => {
     try {
       const userId = getUserIdFromRequest(req);
-      const { token, platform }: RegisterPushTokenRequest = req.body;
 
-      if (!token) {
+      const parsed = registerTokenSchema.safeParse(req.body);
+      if (!parsed.success) {
         return res.status(400).json({
-          error: "Bad Request",
-          message: "Token is required",
+          error: "Validation failed",
+          details: parsed.error.issues.map((i) => ({
+            path: i.path.join("."),
+            message: i.message,
+          })),
         });
       }
 
-      if (!platform) {
-        return res.status(400).json({
-          error: "Bad Request",
-          message: "Platform is required (ios or android)",
-        });
-      }
+      const { token, platform } = parsed.data;
 
       const pushToken = await pushNotificationService.registerToken(
         userId,
@@ -91,7 +114,7 @@ export function createPushRouter(): Router {
         });
       }
 
-      console.error("Failed to register push token:", error);
+      logger.error({ err: error }, "Failed to register push token");
       res.status(400).json({
         error: "Bad Request",
         message: error.message || "Failed to register push token",
@@ -106,14 +129,19 @@ export function createPushRouter(): Router {
   router.delete("/unregister", async (req: Request, res: Response) => {
     try {
       const userId = getUserIdFromRequest(req);
-      const { token }: { token?: string } = req.body;
 
-      if (!token) {
+      const parsed = unregisterTokenSchema.safeParse(req.body);
+      if (!parsed.success) {
         return res.status(400).json({
-          error: "Bad Request",
-          message: "Token is required",
+          error: "Validation failed",
+          details: parsed.error.issues.map((i) => ({
+            path: i.path.join("."),
+            message: i.message,
+          })),
         });
       }
+
+      const { token } = parsed.data;
 
       // Verify the token belongs to the user
       const existingToken = await pushTokenModel.getTokenByToken(token);
@@ -146,7 +174,7 @@ export function createPushRouter(): Router {
         });
       }
 
-      console.error("Failed to unregister push token:", error);
+      logger.error({ err: error }, "Failed to unregister push token");
       res.status(500).json({
         error: "Internal Server Error",
         message: error.message || "Failed to unregister token",
@@ -176,7 +204,7 @@ export function createPushRouter(): Router {
         });
       }
 
-      console.error("Failed to unregister all push tokens:", error);
+      logger.error({ err: error }, "Failed to unregister all push tokens");
       res.status(500).json({
         error: "Internal Server Error",
         message: error.message || "Failed to unregister tokens",
@@ -209,7 +237,7 @@ export function createPushRouter(): Router {
         });
       }
 
-      console.error("Failed to fetch push tokens:", error);
+      logger.error({ err: error }, "Failed to fetch push tokens");
       res.status(500).json({
         error: "Internal Server Error",
         message: error.message || "Failed to fetch tokens",
@@ -249,7 +277,7 @@ export function createPushRouter(): Router {
         });
       }
 
-      console.error("Failed to send test push notification:", error);
+      logger.error({ err: error }, "Failed to send test push notification");
       res.status(500).json({
         error: "Internal Server Error",
         message: error.message || "Failed to send test notification",
