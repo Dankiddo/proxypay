@@ -35,6 +35,24 @@ export interface RenderReceiptInput {
 export const DEFAULT_RECEIPT_TEMPLATE_NAME = "standard-receipt";
 
 /**
+ * Maximum characters per template variable. Branding limits match the ones the
+ * receipt template API enforces; values from other callers are only checked here.
+ */
+export const RECEIPT_FIELD_LIMITS = {
+  businessName: 200,
+  logoUrl: 1000,
+  color: 32,
+  footerText: 500,
+  address: 500,
+  phoneNumber: 50,
+  website: 500,
+  identifier: 128,
+  label: 50,
+  currency: 10,
+  locale: 35,
+} as const;
+
+/**
  * Template management + Handlebars rendering for transaction receipts.
  *
  * Businesses can store custom, versioned Handlebars templates (with branding
@@ -135,7 +153,14 @@ export class ReceiptTemplateService {
       primaryColor: input.primaryColor,
     });
 
-    const viewModel = this.buildViewModel(input, branding);
+    const viewModel = this.buildViewModel(
+      {
+        ...input,
+        locale: truncate(input.locale, RECEIPT_FIELD_LIMITS.locale),
+        transaction: limitTransactionFields(input.transaction),
+      },
+      branding,
+    );
 
     if (active) {
       const compiled = this.getCompiledTemplate(merchantId, templateName, active);
@@ -199,7 +224,7 @@ export class ReceiptTemplateService {
     primaryColor?: string | null;
   }): ReceiptBranding {
     const templateBranding = opts.templateBranding ?? {};
-    return {
+    return limitBrandingFields({
       businessName:
         opts.businessName ??
         opts.merchantDisplayName ??
@@ -217,7 +242,7 @@ export class ReceiptTemplateService {
       address: templateBranding.address ?? process.env.ORG_ADDRESS ?? null,
       phoneNumber: templateBranding.phoneNumber ?? null,
       website: templateBranding.website ?? process.env.ORG_URL ?? null,
-    };
+    });
   }
 
   private buildViewModel(
@@ -335,6 +360,50 @@ export class ReceiptTemplateService {
   </body>
 </html>`;
   }
+}
+
+/** Shortens an oversized string without splitting a surrogate pair. */
+function truncate<T>(value: T, maxLength: number): T {
+  if (typeof value !== "string" || value.length <= maxLength) return value;
+  const cut = value.slice(0, maxLength - 1).replace(/[\uD800-\uDBFF]$/, "");
+  return `${cut}…` as T;
+}
+
+/** Drops oversized values that would be broken, not just shorter, if truncated. */
+function dropOversized<T>(value: T, maxLength: number, fallback: T): T {
+  return typeof value === "string" && value.length > maxLength
+    ? fallback
+    : value;
+}
+
+function limitBrandingFields(branding: ReceiptBranding): ReceiptBranding {
+  const limits = RECEIPT_FIELD_LIMITS;
+  return {
+    businessName: truncate(branding.businessName, limits.businessName),
+    logoUrl: dropOversized(branding.logoUrl, limits.logoUrl, undefined),
+    primaryColor: dropOversized(branding.primaryColor, limits.color, "#0f172a"),
+    accentColor: dropOversized(branding.accentColor, limits.color, "#3498db"),
+    footerText: truncate(branding.footerText, limits.footerText),
+    address: truncate(branding.address, limits.address),
+    phoneNumber: truncate(branding.phoneNumber, limits.phoneNumber),
+    website: dropOversized(branding.website, limits.website, undefined),
+  };
+}
+
+function limitTransactionFields(transaction: Transaction): Transaction {
+  const { identifier, label, currency } = RECEIPT_FIELD_LIMITS;
+  return {
+    ...transaction,
+    id: truncate(transaction.id, identifier),
+    referenceNumber: truncate(transaction.referenceNumber, identifier),
+    type: truncate(transaction.type, label),
+    status: truncate(transaction.status, label),
+    provider: truncate(transaction.provider, label),
+    phoneNumber: truncate(transaction.phoneNumber, identifier),
+    stellarAddress: truncate(transaction.stellarAddress, identifier),
+    transactionHash: truncate(transaction.transactionHash, identifier),
+    currency: truncate(transaction.currency, currency),
+  };
 }
 
 function buildReceiptView(
