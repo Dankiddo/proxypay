@@ -13,6 +13,9 @@
  *   GET    /api/disputes/:disputeId/details
  *     Fetch dispute with full details (notes, evidence, timeline).
  *
+ *   GET    /api/disputes/:disputeId/notes
+ *     Cursor-paginated notes (limit?, cursor?, sort?: date|relevance).
+ *
  *   PATCH  /api/disputes/:disputeId/status
  *     Transition dispute status.
  *     Body: { status: 'open'|'investigating'|'resolved'|'rejected'|'reversed'|'upheld', resolution?: string, assignedTo?: string }
@@ -61,9 +64,15 @@
 
 import { Router, Request, Response } from "express";
 import { DisputeService } from "../services/dispute";
+import { DisputeTimelineService } from "../services/disputeTimeline";
 import { DisputeStatus, DisputePriority } from "../models/dispute";
 import { DisputeStateMachine } from "../services/disputeStateMachine";
-import { uploadSingle, uploadMultiple } from "../middleware/disputeUpload";
+import {
+  uploadSingle,
+  uploadMultiple,
+  handleDisputeUploadError,
+} from "../middleware/disputeUpload";
+import { DISPUTE_EVIDENCE_UPLOAD_LIMITS } from "../config/uploadLimits";
 import {
   uploadDisputeEvidenceToS3,
   uploadMultipleDisputeEvidenceToS3,
@@ -77,6 +86,7 @@ import { requireAuth } from "../middleware/auth";
 import { requirePermission } from "../middleware/rbac";
 import { createError } from "../middleware/errorHandler";
 import { ERROR_CODES } from "../constants/errorCodes";
+import { PaginationError } from "../utils/pagination";
 import {
   gateUpload,
   linkStoredKey,
@@ -101,6 +111,7 @@ const VALID_PRIORITIES: DisputePriority[] = [
 
 const disputeService = new DisputeService();
 const stateMachine = new DisputeStateMachine();
+const timelineService = new DisputeTimelineService();
 
 // ---------------------------------------------------------------------------
 // Transaction-scoped router  (mounted at /api/transactions)
@@ -371,6 +382,119 @@ disputeRoutes.post(
 );
 
 /**
+ * GET /api/disputes/:disputeId/timeline
+ *
+ * Returns the enriched, phase-grouped timeline for a dispute.
+ *
+ * Response: {
+ *   disputeId: string,
+ *   totalEvents: number,
+ *   phases: Array<{ phase, label, events[] }>,
+ *   events: EnrichedTimelineEvent[]
+ * }
+ */
+disputeRoutes.get(
+  "/:disputeId/timeline",
+  requireAuth,
+  requirePermission("dispute:read"),
+  async (req: Request, res: Response) => {
+    try {
+      const timeline = await timelineService.getTimeline(req.params.disputeId);
+      return res.json(timeline);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Failed to get timeline";
+      throw createError(
+        message.includes("not found")
+          ? ERROR_CODES.NOT_FOUND
+          : ERROR_CODES.INTERNAL_ERROR,
+        message,
+        { error: message },
+      );
+    }
+  },
+);
+
+/**
+ * POST /api/disputes/:disputeId/timeline
+ *
+ * Manually add a timeline event (e.g. a note, admin action, or custom event).
+ *
+ * Body: {
+ *   eventType: string,          // e.g. 'manual_note', 'comment'
+ *   actor: string,              // who triggered it
+ *   description?: string,
+ *   oldStatus?: string,
+ *   newStatus?: string,
+ *   metadata?: object
+ * }
+ *
+ * Response: EnrichedTimelineEvent (201)
+ */
+disputeRoutes.post(
+  "/:disputeId/timeline",
+  requireAuth,
+  requirePermission("dispute:update"),
+  async (req: Request, res: Response) => {
+    const { eventType, actor, description, oldStatus, newStatus, metadata } =
+      req.body;
+
+    if (
+      !eventType ||
+      typeof eventType !== "string" ||
+      eventType.trim().length === 0
+    ) {
+      throw createError(
+        ERROR_CODES.MISSING_FIELD,
+        'Field "eventType" is required and must be a non-empty string',
+        {
+          error: 'Field "eventType" is required and must be a non-empty string',
+        },
+      );
+    }
+
+    if (!actor || typeof actor !== "string" || actor.trim().length === 0) {
+      throw createError(
+        ERROR_CODES.MISSING_FIELD,
+        'Field "actor" is required and must be a non-empty string',
+        { error: 'Field "actor" is required and must be a non-empty string' },
+      );
+    }
+
+    if (metadata !== undefined && (typeof metadata !== "object" || Array.isArray(metadata))) {
+      throw createError(
+        ERROR_CODES.INVALID_INPUT,
+        'Field "metadata" must be a plain object if provided',
+        { error: 'Field "metadata" must be a plain object if provided' },
+      );
+    }
+
+    try {
+      const event = await timelineService.addEvent(
+        req.params.disputeId,
+        eventType.trim(),
+        actor.trim(),
+        description,
+        oldStatus,
+        newStatus,
+        metadata,
+      );
+      return res.status(201).json(event);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Failed to add timeline event";
+      throw createError(
+        message.includes("not found")
+          ? ERROR_CODES.NOT_FOUND
+          : ERROR_CODES.INTERNAL_ERROR,
+        message,
+        { error: message },
+      );
+    }
+  },
+);
+
+/**
  * GET /api/disputes/:disputeId
  */
 disputeRoutes.get(
@@ -590,6 +714,86 @@ disputeRoutes.post(
 );
 
 /**
+ * GET /api/disputes/:disputeId/notes
+ *
+ * Cursor-paginated notes for a dispute (issue #622). Large threads previously
+ * had to be read off the dispute detail response, which loads every note.
+ *
+ * Query:
+ *   limit?   page size, default 50 (max 100)
+ *   cursor?  opaque cursor returned as `pagination.nextCursor`
+ *   sort?    'date' (default, newest first) | 'relevance' (assigned agent first)
+ */
+disputeRoutes.get(
+  "/:disputeId/notes",
+  requireAuth,
+  requirePermission("dispute:read"),
+  async (req: Request, res: Response) => {
+    const { limit, cursor, sort } = req.query;
+
+    if (sort !== undefined && sort !== "date" && sort !== "relevance") {
+      throw createError(
+        ERROR_CODES.INVALID_INPUT,
+        'Query "sort" must be one of: date, relevance',
+        { error: 'Query "sort" must be one of: date, relevance' },
+      );
+    }
+
+    if (cursor !== undefined && typeof cursor !== "string") {
+      throw createError(
+        ERROR_CODES.INVALID_INPUT,
+        'Query "cursor" must be a string',
+        { error: 'Query "cursor" must be a string' },
+      );
+    }
+
+    const parsedLimit =
+      typeof limit === "string" ? parseInt(limit, 10) : undefined;
+    if (
+      limit !== undefined &&
+      (parsedLimit === undefined ||
+        !Number.isFinite(parsedLimit) ||
+        parsedLimit < 1)
+    ) {
+      throw createError(
+        ERROR_CODES.INVALID_INPUT,
+        'Query "limit" must be a positive integer',
+        { error: 'Query "limit" must be a positive integer' },
+      );
+    }
+
+    try {
+      const page = await disputeService.getNotesPage(req.params.disputeId, {
+        limit: parsedLimit,
+        cursor: cursor as string | undefined,
+        sort: (sort as "date" | "relevance" | undefined) ?? "date",
+      });
+      return res.json(page);
+    } catch (error) {
+      if (error instanceof PaginationError) {
+        throw createError(ERROR_CODES.INVALID_INPUT, error.message, {
+          error: error.message,
+        });
+      }
+
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Failed to fetch dispute notes";
+      throw createError(
+        message.includes("not found")
+          ? ERROR_CODES.NOT_FOUND
+          : ERROR_CODES.INTERNAL_ERROR,
+        message,
+        {
+          error: message,
+        },
+      );
+    }
+  },
+);
+
+/**
  * POST /api/disputes/:disputeId/notes
  */
 disputeRoutes.post(
@@ -645,6 +849,7 @@ disputeRoutes.post(
   requireAuth,
   requirePermission("dispute:update"),
   uploadSingle.single("file"),
+  handleDisputeUploadError,
   async (req: Request, res: Response) => {
     const { disputeId } = req.params;
     const { description } = req.body;
@@ -709,10 +914,7 @@ disputeRoutes.post(
       if (uploadResult.success && uploadResult.key) {
         await linkStoredKey(security.record.id, uploadResult.key).catch(
           (err: unknown) => {
-            console.error(
-              "Failed to link security record to S3 key:",
-              err,
-            );
+            console.error("Failed to link security record to S3 key:", err);
           },
         );
       }
@@ -754,7 +956,8 @@ disputeRoutes.post(
   "/:disputeId/evidence/multiple",
   requireAuth,
   requirePermission("dispute:update"),
-  uploadMultiple.array("files", 5),
+  uploadMultiple.array("files", DISPUTE_EVIDENCE_UPLOAD_LIMITS.maxFiles),
+  handleDisputeUploadError,
   async (req: Request, res: Response) => {
     const { disputeId } = req.params;
     const { descriptions } = req.body;
@@ -846,10 +1049,7 @@ disputeRoutes.post(
             securityResults[i].record!.id,
             uploadResult.key,
           ).catch((err: unknown) => {
-            console.error(
-              "Failed to link security record to S3 key:",
-              err,
-            );
+            console.error("Failed to link security record to S3 key:", err);
           });
         }
 
@@ -944,7 +1144,10 @@ disputeRoutes.patch(
     const { disputeId, evidenceId } = req.params;
     const { category } = req.body;
 
-    if (!category || !EVIDENCE_CATEGORIES.includes(category as EvidenceCategory)) {
+    if (
+      !category ||
+      !EVIDENCE_CATEGORIES.includes(category as EvidenceCategory)
+    ) {
       throw createError(
         ERROR_CODES.INVALID_INPUT,
         `Field "category" must be one of: ${EVIDENCE_CATEGORIES.join(", ")}`,
@@ -1101,9 +1304,7 @@ disputeRoutes.get(
       return res.json({ count: timeline.length, timeline });
     } catch (error) {
       const message =
-        error instanceof Error
-          ? error.message
-          : "Failed to retrieve timeline";
+        error instanceof Error ? error.message : "Failed to retrieve timeline";
       throw createError(
         message.includes("not found")
           ? ERROR_CODES.NOT_FOUND

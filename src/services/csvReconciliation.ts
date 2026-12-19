@@ -1,17 +1,39 @@
 import { Readable } from "stream";
 import csvParser from "csv-parser";
-import { queryRead } from "../config/database";
+import { z } from "zod";
+import { queryRead, queryWrite } from "../config/database";
 import { DiscrepancyType } from "../models/reconciliation";
+
+// CSV row size limit: 50,000 rows to prevent memory exhaustion
+const MAX_CSV_ROWS = 50000;
 
 export interface ProviderCSVRow {
   reference_number?: string;
   reference_id?: string;
+  provider_reference?: string;
   amount?: string;
   status?: string;
   phone_number?: string;
   provider?: string;
   [key: string]: string | undefined;
 }
+
+/**
+ * Zod schema for CSV header validation
+ * Ensures the CSV contains the required columns
+ */
+export const CSVHeaderSchema = z.object({
+  reference_number: z.string().optional(),
+  reference_id: z.string().optional(),
+  provider_reference: z.string().optional(),
+  amount: z.string(),
+  status: z.string(),
+  phone_number: z.string(),
+  provider: z.string(),
+}).strict().refine(
+  (obj) => obj.reference_number || obj.reference_id || obj.provider_reference,
+  { message: "At least one reference field (reference_number, reference_id, or provider_reference) is required" }
+);
 
 export interface ReconciliationMatch {
   reference_number: string;
@@ -23,6 +45,7 @@ export interface ReconciliationMatch {
   db_record?: {
     id: string;
     reference_number: string;
+    provider_reference?: string;
     amount: string;
     status: string;
     phone_number: string;
@@ -58,15 +81,58 @@ export interface ReconciliationResult {
 
 /**
  * Parse CSV buffer into array of objects
+ * Validates header row against expected schema and enforces row count limit
+ * @throws Error if headers are invalid or row count exceeds limit
  */
 export async function parseCSV(buffer: Buffer): Promise<ProviderCSVRow[]> {
   return new Promise((resolve, reject) => {
     const results: ProviderCSVRow[] = [];
     const stream = Readable.from(buffer);
+    let headerValidated = false;
 
     stream
       .pipe(csvParser())
       .on("data", (data: ProviderCSVRow) => {
+        // Validate header row on first data event
+        if (!headerValidated) {
+          try {
+            // Get the actual keys from the first row to validate schema
+            const keys = Object.keys(data);
+            const headerObj: any = {};
+            for (const key of keys) {
+              headerObj[key] = typeof data[key];
+            }
+            
+            // Validate that required fields exist in the CSV
+            const requiredFields = ["amount", "status", "phone_number", "provider"];
+            const referenceFields = ["reference_number", "reference_id", "provider_reference"];
+            const hasReferenceField = referenceFields.some(f => keys.includes(f));
+            
+            for (const field of requiredFields) {
+              if (!keys.includes(field)) {
+                throw new Error(`Missing required CSV column: ${field}`);
+              }
+            }
+            
+            if (!hasReferenceField) {
+              throw new Error("CSV must contain at least one reference field: reference_number, reference_id, or provider_reference");
+            }
+            
+            headerValidated = true;
+          } catch (error) {
+            stream.destroy();
+            reject(error);
+            return;
+          }
+        }
+
+        // Enforce row count limit
+        if (results.length >= MAX_CSV_ROWS) {
+          stream.destroy();
+          reject(new Error(`CSV file exceeds maximum allowed rows (${MAX_CSV_ROWS})`));
+          return;
+        }
+
         // Trim all string values
         const trimmedData: ProviderCSVRow = {};
         for (const [key, value] of Object.entries(data)) {
@@ -311,6 +377,7 @@ export async function reconcileTransactions(
     SELECT 
       id, 
       reference_number, 
+      provider_reference,
       amount::text as amount, 
       status, 
       phone_number, 
@@ -336,14 +403,20 @@ export async function reconcileTransactions(
   const dbResult = await queryRead(query, params);
   const dbRecords = dbResult.rows;
 
-  // Create lookup maps
-  const dbByReference = new Map(
-    dbRecords.map((r) => [normalizeReferenceNumber(r.reference_number), r]),
-  );
+  // Create lookup maps – index by internal reference_number and provider_reference (#643)
+  const dbByReference = new Map<string, any>();
+  for (const r of dbRecords) {
+    const ref = normalizeReferenceNumber(r.reference_number);
+    if (ref) dbByReference.set(ref, r);
+    const provRef = normalizeReferenceNumber(r.provider_reference);
+    if (provRef) dbByReference.set(provRef, r);
+  }
 
   const providerByReference = new Map(
     providerRows.map((r) => [
-      normalizeReferenceNumber(r.reference_number || r.reference_id),
+      normalizeReferenceNumber(
+        r.provider_reference || r.reference_number || r.reference_id,
+      ),
       r,
     ]),
   );
@@ -353,14 +426,19 @@ export async function reconcileTransactions(
   const matchedDbRefs = new Set<string>();
   const matchedProviderRefs = new Set<string>();
 
-  // Match by reference number
+  // Match by reference number or provider reference
   for (const [refNum, providerRow] of providerByReference.entries()) {
     if (!refNum) continue;
 
     const dbRecord = dbByReference.get(refNum);
 
     if (dbRecord) {
-      matchedDbRefs.add(refNum);
+      if (dbRecord.reference_number) {
+        matchedDbRefs.add(normalizeReferenceNumber(dbRecord.reference_number)!);
+      }
+      if (dbRecord.provider_reference) {
+        matchedDbRefs.add(normalizeReferenceNumber(dbRecord.provider_reference)!);
+      }
       matchedProviderRefs.add(refNum);
 
       const dbAmount = normalizeAmount(dbRecord.amount);
@@ -397,7 +475,7 @@ export async function reconcileTransactions(
   // Find orphaned provider records (in CSV but not in DB)
   const orphaned_provider = providerRows.filter((row) => {
     const refNum = normalizeReferenceNumber(
-      row.reference_number || row.reference_id,
+      row.provider_reference || row.reference_number || row.reference_id,
     );
     return refNum && !matchedProviderRefs.has(refNum);
   });
@@ -405,7 +483,11 @@ export async function reconcileTransactions(
   // Find orphaned DB records (in DB but not in CSV)
   const orphaned_db = dbRecords.filter((record) => {
     const refNum = normalizeReferenceNumber(record.reference_number);
-    return refNum && !matchedDbRefs.has(refNum);
+    const provRef = normalizeReferenceNumber(record.provider_reference);
+    const isMatched =
+      (refNum && matchedDbRefs.has(refNum)) ||
+      (provRef && matchedDbRefs.has(provRef));
+    return !isMatched;
   });
 
   const totalMatched = matched.length;

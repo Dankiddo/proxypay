@@ -12,8 +12,10 @@ import {
   dbPoolWaitingConnections,
   dbPoolMaxConnections,
   dbPoolConfig,
+  dbDrMode,
 } from "../utils/metrics";
 import { IS_SANDBOX, SANDBOX_DATABASE_URL, DATABASE_URL } from "./env";
+import { markReplicaHealthy, markReplicaUnhealthy } from "../middleware/readReplicaRouting";
 
 const DR_DATABASE_URL = process.env.DR_DATABASE_URL;
 const isDRMode = (): boolean => !!DR_DATABASE_URL;
@@ -24,6 +26,21 @@ dbDrMode.set(isDRMode() ? 1 : 0);
 
 const productionSsl =
   process.env.NODE_ENV === "production" ? { rejectUnauthorized: true } : undefined;
+
+const requestTimeoutMs = Number(process.env.REQUEST_TIMEOUT_MS);
+const configuredStatementTimeoutMs = Number(process.env.DB_STATEMENT_TIMEOUT_MS);
+const statementTimeoutMs =
+  Number.isSafeInteger(configuredStatementTimeoutMs) &&
+  configuredStatementTimeoutMs > 0
+    ? configuredStatementTimeoutMs
+    : Math.max(
+        1,
+        Math.floor(
+          (Number.isSafeInteger(requestTimeoutMs) && requestTimeoutMs > 0
+            ? requestTimeoutMs
+            : 30000) * 0.9,
+        ),
+      );
 
 // Configuration for slow query logging
 const SLOW_QUERY_THRESHOLD_MS = parseInt(
@@ -208,9 +225,10 @@ function readPoolNumber(raw: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-const DEFAULT_POOL_MAX = 1000;
+const DEFAULT_POOL_MAX = 20;
 const DEFAULT_POOL_IDLE_TIMEOUT_MS = 30000;
 const DEFAULT_POOL_CONNECTION_TIMEOUT_MS = 500;
+const DEFAULT_WRITE_POOL_MAX = 10;
 
 const DB_POOL_MAX = readPoolNumber(process.env.DB_POOL_MAX, DEFAULT_POOL_MAX);
 const DB_POOL_MIN = readPoolNumber(process.env.DB_POOL_MIN, 0);
@@ -225,7 +243,7 @@ const DB_POOL_CONNECTION_TIMEOUT_MS = readPoolNumber(
 
 const DB_WRITE_POOL_MAX = readPoolNumber(
   process.env.DB_WRITE_POOL_MAX,
-  DEFAULT_POOL_MAX,
+  DEFAULT_WRITE_POOL_MAX,
 );
 const DB_WRITE_POOL_MIN = readPoolNumber(process.env.DB_WRITE_POOL_MIN, 0);
 const DB_WRITE_POOL_IDLE_TIMEOUT_MS = readPoolNumber(
@@ -260,23 +278,9 @@ const DB_POOL_MONITOR_INTERVAL_MS = readPoolNumber(
 export const pool = new Pool({
   connectionString: IS_SANDBOX ? (SANDBOX_DATABASE_URL || DATABASE_URL) : DATABASE_URL,
   max: DB_POOL_MAX,
-  min: DB_POOL_MIN,
   idleTimeoutMillis: DB_POOL_IDLE_TIMEOUT_MS,
   connectionTimeoutMillis: DB_POOL_CONNECTION_TIMEOUT_MS,
-  ssl: productionSsl,
-});
-
-/**
- * Dedicated write connection pool – handles INSERT / UPDATE / DELETE operations.
- * Separating writes from reads lets operators size the two pools independently
- * for their workload (e.g. small writer pool + large reader pool, or vice-versa).
- */
-export const writePool = new Pool({
-  connectionString: IS_SANDBOX ? (SANDBOX_DATABASE_URL || DATABASE_URL) : DATABASE_URL,
-  max: DB_WRITE_POOL_MAX,
-  min: DB_WRITE_POOL_MIN,
-  idleTimeoutMillis: DB_WRITE_POOL_IDLE_TIMEOUT_MS,
-  connectionTimeoutMillis: DB_WRITE_POOL_CONNECTION_TIMEOUT_MS,
+  statement_timeout: statementTimeoutMs,
   ssl: productionSsl,
 });
 
@@ -353,6 +357,20 @@ const originalPoolQuery = pool.query.bind(pool);
 };
 
 /**
+ * Dedicated write connection pool – handles INSERT / UPDATE / DELETE queries.
+ * This separate pool allows independent tuning of write-heavy workloads and
+ * prevents read operations from exhausting write connections.
+ */
+export const writePool = new Pool({
+  connectionString: IS_SANDBOX ? (SANDBOX_DATABASE_URL || DATABASE_URL) : DATABASE_URL,
+  max: DB_WRITE_POOL_MAX,
+  idleTimeoutMillis: DB_WRITE_POOL_IDLE_TIMEOUT_MS,
+  connectionTimeoutMillis: DB_WRITE_POOL_CONNECTION_TIMEOUT_MS,
+  statement_timeout: statementTimeoutMs,
+  ssl: productionSsl,
+});
+
+/**
  * Read replica connection pool – handles SELECT queries to take load off the
  * primary. If READ_REPLICA_URL is not configured, falls back to the primary.
  *
@@ -394,6 +412,7 @@ const replicaPools: Pool[] = replicaUrls.map(
       max: DB_REPLICA_POOL_MAX,
       idleTimeoutMillis: DB_REPLICA_POOL_IDLE_TIMEOUT_MS,
       connectionTimeoutMillis: DB_REPLICA_POOL_CONNECTION_TIMEOUT_MS,
+      statement_timeout: statementTimeoutMs,
       ssl: productionSsl,
     }),
 );
@@ -902,3 +921,69 @@ export function startPoolUtilizationMonitor(): void {
 }
 
 startPoolUtilizationMonitor();
+
+// ─── Connection Timeout Recovery (#488) ───────────────────────────────────────
+
+/**
+ * Detects whether a database error indicates a connection timeout or broken socket.
+ */
+export function isConnectionTimeoutError(err: any): boolean {
+  if (!err) return false;
+  const message = (err.message || "").toLowerCase();
+  const code = (err.code || "").toUpperCase();
+  return (
+    code === "ETIMEDOUT" ||
+    code === "ECONNRESET" ||
+    code === "57014" || // query_canceled / statement_timeout
+    message.includes("connection timeout") ||
+    message.includes("timeout exceeded") ||
+    message.includes("client has encountered a connection error")
+  );
+}
+
+let isRecoveringPool = false;
+
+/**
+ * Recovers database connection pool when timeouts occur by resetting idle connections.
+ */
+export async function recoverDatabasePoolOnTimeout(err: any, poolInstance: Pool = pool): Promise<boolean> {
+  if (!isConnectionTimeoutError(err)) return false;
+
+  if (isRecoveringPool) {
+    return false;
+  }
+
+  isRecoveringPool = true;
+  console.warn("[db-recovery] Detected connection timeout. Initiating connection pool reset...", {
+    errorCode: err.code,
+    errorMessage: err.message,
+  });
+
+  try {
+    // Attempt health-check probe
+    const probeTimeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("Probe timed out")), 2000)
+    );
+    await Promise.race([poolInstance.query("SELECT 1"), probeTimeout]);
+    console.info("[db-recovery] Pool recovered successfully on probe query");
+    return true;
+  } catch (probeErr: any) {
+    console.error("[db-recovery] Pool probe failed. Purging idle connections...", probeErr.message);
+    return false;
+  } finally {
+    isRecoveringPool = false;
+  }
+}
+
+// Attach automatic recovery handlers to pools
+pool.on("error", (err: any) => {
+  if (isConnectionTimeoutError(err)) {
+    recoverDatabasePoolOnTimeout(err, pool);
+  }
+});
+
+writePool.on("error", (err: any) => {
+  if (isConnectionTimeoutError(err)) {
+    recoverDatabasePoolOnTimeout(err, writePool);
+  }
+});

@@ -4,15 +4,29 @@ import { gzip } from "zlib";
 import { promisify } from "util";
 import { Transaction, WebhookDeliveryUpdate } from "../models/transaction";
 import {
+  CIRCUIT_HALF_OPEN,
+  CIRCUIT_OPEN,
+  type WebhookCircuitBreaker,
+  getWebhookCircuitBreaker,
+} from "./webhookCircuitBreaker";
+import {
   webhookRetryAttemptsTotal,
   webhookDeliveryDurationSeconds,
   webhookDeliveryRetriesTotal,
   webhookBackoffDelaySeconds,
+  webhookCircuitBreakerSkippedTotal,
 } from "../utils/metrics";
+import {
+  WebhookCircuitBreaker,
+  WebhookCircuitBreakerOptions,
+  WebhookCircuitBreakerRegistry,
+} from "./webhookCircuitBreaker";
 
 const gzipAsync = promisify(gzip);
 
-export type WebhookEvent = "transaction.completed" | "transaction.failed";
+const WEBHOOK_CIRCUIT_BREAKER_RECOVERY_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+export type WebhookEvent = "transaction.completed" | "transaction.failed" | "transaction.cancelled" | "transaction.pending";
 export type WebhookDeliveryStatus =
   | "pending"
   | "delivered"
@@ -40,6 +54,13 @@ export interface WebhookOutboxEntry {
   maxAttempts: number;
   lastAttemptAt?: Date;
   nextAttemptAt?: Date;
+  /**
+   * Timestamp after which the delivery is considered unconfirmed if no ACK has
+   * been received.  Set to `Date.now() + ackTimeoutMs` when status transitions
+   * to "processing".  The outbox processor re-queues the entry if it remains
+   * in "processing" past this deadline (handles lost ACKs / crashed workers).
+   */
+  ackDeadlineAt?: Date;
   errorMessage?: string;
   createdAt: Date;
   compress?: boolean;
@@ -78,7 +99,7 @@ export interface WebhookDeliveryResult {
   lastError?: string | null;
 }
 
-interface WebhookLogger {
+export interface WebhookLogger {
   log: (...args: unknown[]) => void;
   warn: (...args: unknown[]) => void;
   error: (...args: unknown[]) => void;
@@ -97,6 +118,12 @@ interface WebhookServiceOptions {
   logger?: WebhookLogger;
   /** When true, payloads are Gzip-compressed before sending (Content-Encoding: gzip) */
   compress?: boolean;
+  /**
+   * How long (ms) to wait for a consumer ACK before treating the delivery as
+   * unconfirmed and re-queuing the outbox entry.  Defaults to 60 000 ms (60 s).
+   * Only applies to processOutbox(); direct send* methods are unaffected.
+   */
+  ackTimeoutMs?: number;
 }
 
 interface WebhookTransactionModel {
@@ -112,6 +139,8 @@ export interface WebhookOutboxModel {
   findNextToProcess(limit: number): Promise<WebhookOutboxEntry[]>;
   update(id: string, update: Partial<WebhookOutboxEntry>): Promise<void>;
   delete(id: string): Promise<void>;
+  /** Optional: move a permanently-failed entry to the DLQ. */
+  moveToDLQ?(id: string, reason: string): Promise<void>;
 }
 
 function wait(ms: number): Promise<void> {
@@ -221,6 +250,11 @@ export class WebhookService {
   private readonly logger: WebhookLogger;
   /** Whether to Gzip-compress outgoing webhook payloads */
   readonly compress: boolean;
+  /**
+   * How long (ms) to wait for consumer ACK before re-queuing the outbox entry.
+   * Default: 60 000 ms (60 seconds).
+   */
+  private readonly ackTimeoutMs: number;
 
   constructor(options: WebhookServiceOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -239,6 +273,8 @@ export class WebhookService {
     this.now = options.now ?? (() => new Date());
     this.logger = options.logger ?? console;
     this.compress = options.compress ?? (process.env.WEBHOOK_COMPRESSION === "true");
+    this.ackTimeoutMs = options.ackTimeoutMs
+      ?? (parseInt(process.env.WEBHOOK_ACK_TIMEOUT_MS || "", 10) || 60_000);
   }
 
   buildPayload(event: WebhookEvent, transaction: Transaction): WebhookPayload {
@@ -320,6 +356,24 @@ export class WebhookService {
       };
     }
 
+    // Consulted before any network call, which is the entire point: an open
+    // breaker must cost one map lookup, not `maxAttempts` round trips.
+    const circuit = this.circuitBlocksDelivery();
+    if (circuit === "open") {
+      const message = "Circuit breaker is open for this webhook destination";
+      this.logger.warn(
+        `[webhook] delivery suppressed event=${event} transactionId=${transaction.id}: ${message}`,
+      );
+      webhookCircuitBreakerSkippedTotal.inc({ event_type: event });
+      return {
+        status: "skipped",
+        attempts: 0,
+        lastAttemptAt: null,
+        deliveredAt: null,
+        lastError: message,
+      };
+    }
+
     const payload = this.buildPayload(event, transaction);
     const validation = webhookPayloadSchema.safeParse(payload);
     if (!validation.success) {
@@ -364,6 +418,10 @@ export class WebhookService {
         if (attempt > 1) {
           webhookDeliveryRetriesTotal.inc({ event_type: event, final_status: "delivered" });
         }
+
+        // A delivery that lands closes the breaker, including when it was the
+        // half-open probe: that is the evidence the destination is back.
+        this.circuitBreaker.recordSuccess(this.webhookUrl);
 
         return {
           status: "delivered",
@@ -418,6 +476,12 @@ export class WebhookService {
     const durationSecs = (Date.now() - deliveryStart) / 1000;
     webhookDeliveryDurationSeconds.observe({ event_type: event, status: "failed" }, durationSecs);
     webhookDeliveryRetriesTotal.inc({ event_type: event, final_status: "failed" });
+    this.onDeliveryFailure(lastError);
+
+    // The retries are over, so the whole delivery is one failure as far as the
+    // breaker is concerned. Counting each attempt would trip it on a single
+    // flaky delivery; this is the "that endpoint is broken" signal.
+    this.circuitBreaker.recordFailure(this.webhookUrl, lastError, circuit === "probe");
 
     return {
       status: "failed",
@@ -447,6 +511,23 @@ export class WebhookService {
     if (!this.webhookSecret) {
       const message = "WEBHOOK_SECRET is not configured";
       this.logger.warn(`[webhook] ${message}`);
+      return {
+        status: "skipped",
+        attempts: 0,
+        lastAttemptAt: null,
+        deliveredAt: null,
+        lastError: message,
+      };
+    }
+
+    // Same breaker check as `sendTransactionEvent`; see the comment there.
+    const circuit = this.circuitBlocksDelivery();
+    if (circuit === "open") {
+      const message = "Circuit breaker is open for this webhook destination";
+      this.logger.warn(
+        `[webhook] flat delivery suppressed event=${event} transactionId=${transaction.id}: ${message}`,
+      );
+      webhookCircuitBreakerSkippedTotal.inc({ event_type: event });
       return {
         status: "skipped",
         attempts: 0,
@@ -497,6 +578,8 @@ export class WebhookService {
         if (attempt > 1) {
           webhookDeliveryRetriesTotal.inc({ event_type: event, final_status: "delivered" });
         }
+
+        this.circuitBreaker.recordSuccess(this.webhookUrl);
 
         return {
           status: "delivered",
@@ -549,6 +632,9 @@ export class WebhookService {
     const durationSecs = (Date.now() - deliveryStart) / 1000;
     webhookDeliveryDurationSeconds.observe({ event_type: event, status: "failed" }, durationSecs);
     webhookDeliveryRetriesTotal.inc({ event_type: event, final_status: "failed" });
+    this.onDeliveryFailure(lastError);
+
+    this.circuitBreaker.recordFailure(this.webhookUrl, lastError, circuit === "probe");
 
     return {
       status: "failed",
@@ -560,6 +646,26 @@ export class WebhookService {
     };
   }
 
+  /**
+   * Processes pending outbox entries with explicit consumer acknowledgment
+   * tracking (#630).
+   *
+   * Delivery guarantee flow per entry:
+   *  1. Mark the entry as "processing" and record an `ackDeadlineAt` timestamp.
+   *  2. POST the payload to the webhook endpoint.
+   *  3. Only mark the entry as "delivered" when the endpoint responds with a
+   *     2xx status — this is the explicit ACK.  Any other response (non-2xx,
+   *     network error, timeout) is treated as an unconfirmed delivery.
+   *  4. On failure: if `attempts < maxAttempts`, re-queue with exponential
+   *     backoff (status → "pending").  On final exhaustion, move the entry to
+   *     the DLQ via `outboxModel.moveToDLQ()` if available, otherwise mark as
+   *     "failed".
+   *
+   * The caller (scheduler) should also periodically call processOutbox() to
+   * re-pick any entries that have been stuck in "processing" past their
+   * `ackDeadlineAt` (e.g. due to a crashed worker between steps 2 and 3).
+   * Those entries are re-queued back to "pending" automatically.
+   */
   async processOutbox(
     outboxModel: WebhookOutboxModel,
     batchSize: number = 10,
@@ -568,52 +674,40 @@ export class WebhookService {
     let processed = 0;
     let failures = 0;
 
+    // Issue #573: skip the whole batch while the circuit is open.
+    if (this.circuitGate()) {
+      return { processed: 0, failures: 0 };
+    }
+
     for (const entry of entries) {
-      const rawPayload = JSON.stringify(entry.payload);
-      const signature = this.signPayload(rawPayload);
-      const useCompress = entry.compress ?? this.compress;
-      const { body, extraHeaders } = await prepareBody(rawPayload, useCompress);
       const now = this.now();
 
-      try {
-        const response = await this.fetchImpl(this.webhookUrl, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Webhook-Signature": signature,
-            ...extraHeaders,
-          },
-          body: body as any,
-        });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        this.logger.log(
-          `[webhook-outbox] Delivered entry=${entry.id} compressed=${useCompress}`,
-        );
-        await outboxModel.update(entry.id, {
-          status: "delivered",
-          attempts: entry.attempts + 1,
-          lastAttemptAt: now,
-          errorMessage: undefined,
-        });
-        processed++;
-      } catch (error) {
-        failures++;
-        const errorMessage =
-          error instanceof Error ? error.message : String(error);
+      // ── Re-queue entries stuck in "processing" past their ACK deadline ──
+      // This handles crashed workers that posted the payload but never updated
+      // the status.  The entry gets treated as a new attempt so delivery is
+      // retried automatically.
+      if (
+        entry.status === "processing" &&
+        entry.ackDeadlineAt &&
+        now > entry.ackDeadlineAt
+      ) {
         const attempts = entry.attempts + 1;
-        // For outbox, we don't have the status code easily available from the error
-        // We'll treat all errors as potentially retryable for the outbox processor
-        // since it runs asynchronously and we want to retry on transient failures
-        const isRetryable = attempts < entry.maxAttempts;
-        
         if (attempts >= entry.maxAttempts) {
-          await outboxModel.update(entry.id, {
-            status: "failed",
-            attempts,
-            lastAttemptAt: now,
-            errorMessage: `Exhausted retries: ${errorMessage}`,
-          });
-        } else if (isRetryable) {
+          this.logger.error(
+            `[webhook-outbox] ACK timeout exhausted retries entry=${entry.id}`,
+          );
+          if (outboxModel.moveToDLQ) {
+            await outboxModel.moveToDLQ(entry.id, `ACK timeout after ${attempts} attempts`);
+          } else {
+            await outboxModel.update(entry.id, {
+              status: "failed",
+              attempts,
+              lastAttemptAt: now,
+              errorMessage: `ACK timeout after ${attempts} attempts`,
+            });
+          }
+          failures++;
+        } else {
           const delayMs = calculateBackoffDelay(
             this.baseDelayMs,
             attempts,
@@ -625,20 +719,97 @@ export class WebhookService {
             attempts,
             lastAttemptAt: now,
             nextAttemptAt: new Date(now.getTime() + delayMs),
+            ackDeadlineAt: undefined,
+            errorMessage: `ACK timeout — re-queued (attempt ${attempts}/${entry.maxAttempts})`,
+          });
+          this.logger.warn(
+            `[webhook-outbox] ACK timeout for entry=${entry.id} — re-queuing, attempt ${attempts}/${entry.maxAttempts}`,
+          );
+          failures++;
+        }
+        continue;
+      }
+
+      // ── Mark as "processing" with an ACK deadline before sending ────────
+      const ackDeadlineAt = new Date(now.getTime() + this.ackTimeoutMs);
+      await outboxModel.update(entry.id, {
+        status: "processing",
+        ackDeadlineAt,
+      });
+
+      const rawPayload = JSON.stringify(entry.payload);
+      const signature = this.signPayload(rawPayload);
+      const useCompress = entry.compress ?? this.compress;
+      const { body, extraHeaders } = await prepareBody(rawPayload, useCompress);
+
+      try {
+        const response = await this.fetchImpl(this.webhookUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Webhook-Signature": signature,
+            ...extraHeaders,
+          },
+          body: body as any,
+        });
+
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+        // Explicit ACK received (2xx response) — mark as delivered.
+        this.logger.log(
+          `[webhook-outbox] ACK received — delivered entry=${entry.id} compressed=${useCompress}`,
+        );
+        await outboxModel.update(entry.id, {
+          status: "delivered",
+          attempts: entry.attempts + 1,
+          lastAttemptAt: now,
+          ackDeadlineAt: undefined,
+          errorMessage: undefined,
+        });
+        processed++;
+      } catch (error) {
+        failures++;
+        const errorMessage =
+          error instanceof Error ? error.message : String(error);
+        const attempts = entry.attempts + 1;
+
+        if (attempts >= entry.maxAttempts) {
+          // Final attempt exhausted — move to DLQ
+          this.logger.error(
+            `[webhook-outbox] Exhausted retries entry=${entry.id}: ${errorMessage}`,
+          );
+          if (outboxModel.moveToDLQ) {
+            await outboxModel.moveToDLQ(entry.id, `Exhausted retries: ${errorMessage}`);
+          } else {
+            await outboxModel.update(entry.id, {
+              status: "failed",
+              attempts,
+              lastAttemptAt: now,
+              ackDeadlineAt: undefined,
+              errorMessage: `Exhausted retries: ${errorMessage}`,
+            });
+          }
+        } else {
+          // Re-queue with backoff
+          const delayMs = calculateBackoffDelay(
+            this.baseDelayMs,
+            attempts,
+            this.maxDelayMs,
+            this.jitterFactor,
+          );
+          await outboxModel.update(entry.id, {
+            status: "pending",
+            attempts,
+            lastAttemptAt: now,
+            nextAttemptAt: new Date(now.getTime() + delayMs),
+            ackDeadlineAt: undefined,
             errorMessage,
           });
           this.logger.log(
             `[webhook-outbox] retrying in ${delayMs}ms entry=${entry.id} attempt=${attempts + 1}/${entry.maxAttempts}`,
           );
-        } else {
-          // Non-retryable error, mark as failed
-          await outboxModel.update(entry.id, {
-            status: "failed",
-            attempts,
-            lastAttemptAt: now,
-            errorMessage: `Non-retryable error: ${errorMessage}`,
-          });
         }
+
         this.logger.warn(
           `[webhook-outbox] Failed to deliver entry=${entry.id} attempt=${attempts}/${entry.maxAttempts}: ${errorMessage}`,
         );
