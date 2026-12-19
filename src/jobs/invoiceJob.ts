@@ -72,6 +72,11 @@ export async function runMonthlyInvoiceJob() {
           year,
           monthTransactions
         );
+        if (!invoice.created) {
+          // Another job run issued this invoice and is responsible for emailing it
+          logger.debug(`Invoice already created for user ${userId} in ${month}/${year}`);
+          continue;
+        }
 
         // 4. Send Email
         try {
