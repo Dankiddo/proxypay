@@ -1,3 +1,5 @@
+import logger from "../utils/logger";
+
 /**
  * Exponential backoff retries for transient failures (network, timeouts, 5xx).
  * Permanent errors (validation, insufficient funds, etc.) are not retried.
@@ -41,10 +43,35 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Thrown instead of retrying when the next attempt would miss the deadline. */
+export class RetryDeadlineExceededError extends Error {
+  constructor(
+    public readonly deadline: Date,
+    public readonly lastError?: unknown,
+  ) {
+    const reason =
+      lastError === undefined
+        ? ""
+        : `: ${lastError instanceof Error ? lastError.message : String(lastError)}`;
+    super(`SLA deadline ${deadline.toISOString()} exceeded${reason}`);
+    this.name = "RetryDeadlineExceededError";
+  }
+}
+
+/** True when work starting `delayMs` from now would begin at or after the deadline. */
+export function wouldMissDeadline(
+  deadline: Date | undefined,
+  delayMs = 0,
+): deadline is Date {
+  return deadline !== undefined && Date.now() + delayMs >= deadline.getTime();
+}
+
 export interface WithRetryOptions {
   maxAttempts: number;
   baseDelayMs: number;
   provider?: string;
+  /** No retry is scheduled at or after this time. The first attempt always runs. */
+  deadline?: Date;
   /** Called after a failed attempt when another attempt will follow */
   onRetry?: (info: { attempt: number; error: unknown }) => void | Promise<void>;
 }
@@ -70,12 +97,20 @@ export async function withRetry<T>(
         isTransientError(error, options.provider) && attempt < maxAttempts;
       if (!canRetry) throw error;
 
-      console.warn(
-        `[retry] transient failure attempt ${attempt}/${maxAttempts}, backing off`,
-        error instanceof Error ? error.message : error,
+      const delayMs = baseDelayMs * Math.pow(2, attempt - 1);
+      if (wouldMissDeadline(options.deadline, delayMs)) {
+        throw new RetryDeadlineExceededError(options.deadline, error);
+      }
+
+      logger.warn(
+        {
+          attempt,
+          maxAttempts,
+          error: error instanceof Error ? error.message : error,
+        },
+        "[retry] transient failure, backing off",
       );
       await onRetry?.({ attempt, error });
-      const delayMs = baseDelayMs * Math.pow(2, attempt - 1);
       await sleep(delayMs);
     }
   }

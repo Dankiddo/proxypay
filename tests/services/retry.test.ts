@@ -1,3 +1,4 @@
+import logger from "../../src/utils/logger";
 import { isTransientError, withRetry } from "../../src/services/retry";
 
 describe("retry service", () => {
@@ -53,7 +54,7 @@ describe("retry service", () => {
 
     it("waits with exponential backoff between transient retries", async () => {
       jest.useFakeTimers();
-      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const warnSpy = jest.spyOn(logger, "warn").mockImplementation(() => undefined);
       let calls = 0;
       const fn = jest.fn(async () => {
         calls++;
@@ -70,8 +71,8 @@ describe("retry service", () => {
       expect(fn).toHaveBeenCalledTimes(1);
       expect(warnSpy).toHaveBeenNthCalledWith(
         1,
-        "[retry] transient failure attempt 1/3, backing off",
-        "ETIMEDOUT",
+        { attempt: 1, maxAttempts: 3, error: "ETIMEDOUT" },
+        "[retry] transient failure, backing off",
       );
 
       await jest.advanceTimersByTimeAsync(99);
@@ -82,8 +83,8 @@ describe("retry service", () => {
       expect(fn).toHaveBeenCalledTimes(2);
       expect(warnSpy).toHaveBeenNthCalledWith(
         2,
-        "[retry] transient failure attempt 2/3, backing off",
-        "ETIMEDOUT",
+        { attempt: 2, maxAttempts: 3, error: "ETIMEDOUT" },
+        "[retry] transient failure, backing off",
       );
 
       await jest.advanceTimersByTimeAsync(199);
