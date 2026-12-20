@@ -1,6 +1,14 @@
 import { Router, Request, Response } from "express";
 import { pushNotificationService, pushTokenModel, type PushToken } from "../services/push";
 import { GraphQLError } from "graphql";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+
+const RegisterPushTokenSchema = z.object({
+  token: z.string().min(1).max(4096),
+  platform: z.enum(["ios", "android"]),
+});
+const UnregisterPushTokenSchema = z.object({ token: z.string().min(1).max(4096) });
 
 export interface RegisterPushTokenRequest {
   token: string;
@@ -54,7 +62,7 @@ export function createPushRouter(): Router {
    * POST /push/register
    * Register a new FCM token for push notifications
    */
-  router.post("/register", async (req: Request, res: Response) => {
+  router.post("/register", validateRequest(RegisterPushTokenSchema), async (req: Request, res: Response) => {
     try {
       const userId = getUserIdFromRequest(req);
       const { token, platform }: RegisterPushTokenRequest = req.body;
@@ -103,7 +111,7 @@ export function createPushRouter(): Router {
    * DELETE /push/unregister
    * Unregister a specific FCM token
    */
-  router.delete("/unregister", async (req: Request, res: Response) => {
+  router.delete("/unregister", validateRequest(UnregisterPushTokenSchema), async (req: Request, res: Response) => {
     try {
       const userId = getUserIdFromRequest(req);
       const { token }: { token?: string } = req.body;

@@ -4,6 +4,13 @@ import { TransactionModel } from "../models/transaction";
 import { UserModel } from "../models/users";
 import { parseRequestPagination } from "../middleware/pagination";
 import { PaginationError, createCursor } from "../utils/pagination";
+import { z } from "zod";
+import { parseBody } from "../middleware/validation";
+
+const ReviewAmlAlertSchema = z.object({
+  status: z.enum(["reviewed", "dismissed"]),
+  reviewNotes: z.string().max(5000).optional(),
+});
 
 const amlAlertModel = new AMLAlertModel();
 const transactionModel = new TransactionModel();
@@ -191,7 +198,9 @@ export const reviewAmlAlert = async (
 ): Promise<void> => {
   try {
     const { alertId } = req.params;
-    const { status, reviewNotes } = req.body;
+    const body = parseBody(ReviewAmlAlertSchema, req, res);
+    if (!body) return;
+    const { status, reviewNotes } = body;
 
     if (!req.jwtUser?.userId) {
       res.status(401).json({ error: "Authentication required" });

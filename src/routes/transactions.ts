@@ -35,6 +35,12 @@ import {
 import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "../middleware/errorHandler";
 import { requirePermission } from "../middleware/rbac";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+
+const ShareReceiptSchema = z.object({
+  expiresIn: z.coerce.number().finite().optional(),
+});
 import { transactionReversalService } from "../services/transactionReversalService";
 
 export const transactionRoutes = Router();
@@ -145,6 +151,7 @@ transactionRoutes.post(
   TimeoutPresets.quick,
   haltOnTimedout,
   authenticateToken,
+  validateRequest(ShareReceiptSchema),
   async (req: Request, res: Response) => {
     try {
       const { id } = req.params;

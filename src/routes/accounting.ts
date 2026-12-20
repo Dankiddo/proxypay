@@ -7,6 +7,14 @@ import {
 } from "../queue/syncQueue";
 import { authenticateToken } from "../middleware/auth";
 import { requirePermission } from "../middleware/rbac";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+
+const AccountingSyncSchema = z.object({
+  transactionId: z.string().min(1).max(255),
+  platform: z.enum(["quickbooks", "xero"]),
+  payload: z.record(z.string(), z.unknown()),
+});
 
 export const accountingRoutes = Router();
 
@@ -17,7 +25,7 @@ accountingRoutes.use(authenticateToken);
  * POST /api/accounting/sync
  * Enqueues a QuickBooks or Xero sync job
  */
-accountingRoutes.post("/sync", async (req: Request, res: Response) => {
+accountingRoutes.post("/sync", validateRequest(AccountingSyncSchema), async (req: Request, res: Response) => {
   const { transactionId, platform, payload } = req.body;
 
   if (!transactionId) {

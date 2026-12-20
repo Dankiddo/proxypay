@@ -18,6 +18,8 @@ import { Router, Request, Response } from "express";
 import { requireAuth } from "../middleware/auth";
 import { MerchantWebhookModel, CreateWebhookInput, UpdateWebhookInput } from "../models/merchantWebhook";
 import { MerchantWebhookService } from "../services/merchantWebhookService";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
 
 const router = Router();
 const webhookModel = new MerchantWebhookModel();
@@ -33,6 +35,25 @@ function getUserId(req: Request): string | null {
 }
 
 const URL_REGEX = /^https?:\/\/.+/i;
+
+const webhookUrlField = z.string().max(2048).regex(URL_REGEX, "url must be a valid HTTP/HTTPS URL");
+const webhookSecretField = z.string().min(16).max(512);
+const webhookEventsField = z.array(z.string().min(1).max(100)).max(100);
+
+const CreateWebhookSchema = z.object({
+  url: webhookUrlField,
+  secret: webhookSecretField,
+  events: webhookEventsField.optional(),
+  description: z.string().max(1000).optional(),
+});
+
+const UpdateWebhookSchema = z.object({
+  url: webhookUrlField.optional(),
+  secret: webhookSecretField.optional(),
+  events: webhookEventsField.optional(),
+  description: z.string().max(1000).optional(),
+  is_active: z.boolean().optional(),
+});
 
 function validateCreateBody(body: unknown): { data: CreateWebhookInput; error?: never } | { error: string; data?: never } {
   if (!body || typeof body !== "object") return { error: "Request body required" };
@@ -83,7 +104,7 @@ router.get("/", async (req: Request, res: Response) => {
 
 // ── Create ─────────────────────────────────────────────────────────────────
 
-router.post("/", async (req: Request, res: Response) => {
+router.post("/", validateRequest(CreateWebhookSchema), async (req: Request, res: Response) => {
   const userId = getUserId(req);
   if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
@@ -120,7 +141,7 @@ router.get("/:id", async (req: Request, res: Response) => {
 
 // ── Update ─────────────────────────────────────────────────────────────────
 
-router.patch("/:id", async (req: Request, res: Response) => {
+router.patch("/:id", validateRequest(UpdateWebhookSchema), async (req: Request, res: Response) => {
   const userId = getUserId(req);
   if (!userId) return res.status(401).json({ error: "Unauthorized" });
 

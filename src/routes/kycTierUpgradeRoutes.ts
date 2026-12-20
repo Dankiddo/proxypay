@@ -17,6 +17,8 @@ import {
 import { KYC_REJECTION_REASONS } from "../config/kycRejectionReasons";
 import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "../middleware/errorHandler";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
 
 const router = Router();
 
@@ -38,6 +40,23 @@ const normalizeBulkIds = (value: unknown): string[] => {
 
   return Array.from(new Set(ids));
 };
+
+// ─── request body schemas ─────────────────────────────────────────────────────
+
+const notesField = z.string().max(5_000).optional();
+const bulkIdsField = z.array(z.string().max(255)).max(1_000);
+
+const ApproveSchema = z.object({ notes: notesField });
+const RejectSchema = z.object({
+  notes: notesField,
+  rejection_reason: z.string().max(1_000).optional(),
+});
+const BulkApproveSchema = z.object({ requestIds: bulkIdsField, notes: notesField });
+const BulkRejectSchema = z.object({
+  requestIds: bulkIdsField,
+  notes: notesField,
+  rejection_reason: z.string().max(1_000).optional(),
+});
 
 // ─── list ─────────────────────────────────────────────────────────────────────
 
@@ -68,7 +87,7 @@ router.get("/", async (req: Request, res: Response) => {
 
 // ─── approve ──────────────────────────────────────────────────────────────────
 
-router.post("/:id/approve", async (req: Request, res: Response) => {
+router.post("/:id/approve", validateRequest(ApproveSchema), async (req: Request, res: Response) => {
   try {
     const requestId = req.params.id;
     const reviewedBy: string | undefined =
@@ -107,7 +126,7 @@ router.post("/:id/approve", async (req: Request, res: Response) => {
 
 // ─── reject ───────────────────────────────────────────────────────────────────
 
-router.post("/:id/reject", async (req: Request, res: Response) => {
+router.post("/:id/reject", validateRequest(RejectSchema), async (req: Request, res: Response) => {
   try {
     const requestId = req.params.id;
     const reviewedBy: string | undefined =
@@ -157,7 +176,7 @@ router.post("/:id/reject", async (req: Request, res: Response) => {
 });
 
 // POST /api/admin/kyc-upgrades/bulk/approve
-router.post("/bulk/approve", async (req: Request, res: Response) => {
+router.post("/bulk/approve", validateRequest(BulkApproveSchema), async (req: Request, res: Response) => {
   try {
     const reviewedBy: string | undefined =
       (req as any).jwtUser?.userId ?? (req as any).user?.id;
@@ -225,7 +244,7 @@ router.post("/bulk/approve", async (req: Request, res: Response) => {
 });
 
 // POST /api/admin/kyc-upgrades/bulk/reject
-router.post("/bulk/reject", async (req: Request, res: Response) => {
+router.post("/bulk/reject", validateRequest(BulkRejectSchema), async (req: Request, res: Response) => {
   try {
     const reviewedBy: string | undefined =
       (req as any).jwtUser?.userId ?? (req as any).user?.id;

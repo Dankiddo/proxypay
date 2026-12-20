@@ -8,6 +8,8 @@ import { authenticateToken } from "../middleware/auth";
 import { checkAccountStatusStrict } from "../middleware/checkAccountStatus";
 import { requireScope, ApiKeyScope } from "../middleware/scopeEnforcement";
 import { createAuthRateLimiter } from "../middleware/authRateLimit";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
 
 interface CsvRow {
   name: string;
@@ -40,6 +42,37 @@ const invitationAcceptRateLimiter = createAuthRateLimiter({
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_REGEX = /^\+?\d{7,15}$/;
 const COUNTRY_REGEX = /^[A-Z]{2}$/;
+
+// JSON body schemas. Rules mirror validateRow() so single-create and CSV
+// import accept the same data. Unknown keys (e.g. status, kycStatus) are
+// stripped, preventing mass-assignment into the merchant record.
+const merchantFields = {
+  name: z.string().trim().min(1).max(255),
+  email: z.string().trim().max(255).regex(EMAIL_REGEX, "Invalid email"),
+  phoneNumber: z
+    .string()
+    .max(32)
+    .refine((v) => PHONE_REGEX.test(v.replace(/[\s\-()]/g, "")), "Invalid phone number"),
+  businessName: z.string().max(255).optional(),
+  businessType: z.string().max(100).optional(),
+  taxId: z.string().max(50).optional(),
+  address: z.string().max(500).optional(),
+  city: z.string().max(100).optional(),
+  country: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .regex(COUNTRY_REGEX, "Country must be an ISO 3166-1 alpha-2 code")
+    .optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+};
+
+const CreateMerchantSchema = z.object(merchantFields);
+const CreateSubAccountSchema = z.object({
+  ...merchantFields,
+  maxSubAccounts: z.number().int().nonnegative().max(10_000).optional(),
+});
+const MoveSubAccountSchema = z.object({ newParentId: z.string().min(1).max(255) });
 
 function validateRow(row: CsvRow, index: number): ValidationError[] {
   const errors: ValidationError[] = [];
@@ -190,6 +223,7 @@ merchantRoutes.post(
   authenticateToken,
   requireAdmin,
   requireScope(ApiKeyScope.TRANSACTIONS_WRITE, ApiKeyScope.ADMIN),
+  validateRequest(CreateMerchantSchema),
   async (req: Request, res: Response) => {
     try {
       const input: CreateMerchantInput = req.body;
@@ -422,6 +456,7 @@ merchantRoutes.post(
   "/:id/sub-accounts",
   authenticateToken,
   requireAdmin,
+  validateRequest(CreateSubAccountSchema),
   async (req: Request, res: Response) => {
     try {
       const { id } = req.params;
@@ -548,6 +583,7 @@ merchantRoutes.put(
   "/:id/parent",
   authenticateToken,
   requireAdmin,
+  validateRequest(MoveSubAccountSchema),
   async (req: Request, res: Response) => {
     try {
       const { id } = req.params;

@@ -1,11 +1,19 @@
 import { Router, Request, Response } from "express";
 import { ReferralModel } from "../models/referral";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+
+const GenerateReferralSchema = z.object({ userId: z.string().min(1).max(255) });
+const UseReferralSchema = z.object({
+	userId: z.string().min(1).max(255),
+	referral_code: z.string().min(1).max(64),
+});
 
 const router = Router();
 const referralModel = new ReferralModel();
 
 // Generate a referral code for a user (idempotent)
-router.post("/generate", async (req: Request, res: Response) => {
+router.post("/generate", validateRequest(GenerateReferralSchema), async (req: Request, res: Response) => {
 	const { userId } = req.body;
 	if (!userId) return res.status(400).json({ error: "Missing userId" });
 	try {
@@ -21,7 +29,7 @@ router.post("/generate", async (req: Request, res: Response) => {
 });
 
 // Use a referral code during signup
-router.post("/use", async (req: Request, res: Response) => {
+router.post("/use", validateRequest(UseReferralSchema), async (req: Request, res: Response) => {
 	const { userId, referral_code } = req.body;
 	if (!userId || !referral_code) return res.status(400).json({ error: "Missing userId or referral_code" });
 	try {

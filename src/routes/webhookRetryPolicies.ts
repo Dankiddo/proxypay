@@ -2,6 +2,24 @@ import { Router, Request, Response } from 'express';
 import { WebhookRetryPolicyModel, WebhookRetryPolicyInput } from '../models/webhookRetryPolicy';
 import { requireAuth } from '../middleware/auth';
 import logger from '../utils/logger';
+import { z } from 'zod';
+import { validateRequest } from '../middleware/validation';
+
+// Shared by create and update so PATCH can't bypass the bounds POST enforces.
+const retryPolicyFields = {
+  maxAttempts: z.number().int().min(1).max(10).optional(),
+  baseDelayMs: z.number().int().min(100).max(3_600_000).optional(),
+  maxDelayMs: z.number().int().min(1000).max(86_400_000).optional(),
+  multiplier: z.number().min(1.0).max(10.0).optional(),
+  jitterFactor: z.number().min(0).max(1).optional(),
+  enabled: z.boolean().optional(),
+};
+
+const CreateRetryPolicySchema = z.object({
+  merchantId: z.string().min(1).max(255),
+  ...retryPolicyFields,
+});
+const UpdateRetryPolicySchema = z.object(retryPolicyFields);
 
 export const webhookRetryPolicyRoutes = Router();
 const policyModel = new WebhookRetryPolicyModel();
@@ -45,7 +63,7 @@ webhookRetryPolicyRoutes.get('/:merchantId', requireAuth, async (req: Request, r
  * POST /api/admin/webhook-retry-policies
  * Create or update a webhook retry policy for a merchant
  */
-webhookRetryPolicyRoutes.post('/', requireAuth, async (req: Request, res: Response) => {
+webhookRetryPolicyRoutes.post('/', requireAuth, validateRequest(CreateRetryPolicySchema), async (req: Request, res: Response) => {
   try {
     const { merchantId, maxAttempts, baseDelayMs, maxDelayMs, multiplier, jitterFactor, enabled } = req.body;
 
@@ -109,7 +127,7 @@ webhookRetryPolicyRoutes.post('/', requireAuth, async (req: Request, res: Respon
  * PATCH /api/admin/webhook-retry-policies/:merchantId
  * Update an existing webhook retry policy
  */
-webhookRetryPolicyRoutes.patch('/:merchantId', requireAuth, async (req: Request, res: Response) => {
+webhookRetryPolicyRoutes.patch('/:merchantId', requireAuth, validateRequest(UpdateRetryPolicySchema), async (req: Request, res: Response) => {
   try {
     const { merchantId } = req.params;
     const { maxAttempts, baseDelayMs, maxDelayMs, multiplier, jitterFactor, enabled } = req.body;
