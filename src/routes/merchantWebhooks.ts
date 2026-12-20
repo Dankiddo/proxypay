@@ -16,8 +16,13 @@
 
 import { Router, Request, Response } from "express";
 import { requireAuth } from "../middleware/auth";
+import logger from "../utils/logger";
 import { MerchantWebhookModel, CreateWebhookInput, UpdateWebhookInput } from "../models/merchantWebhook";
-import { MerchantWebhookService } from "../services/merchantWebhookService";
+import {
+  MerchantWebhookService,
+  validateWebhookUrl,
+  WebhookUrlValidationError,
+} from "../services/merchantWebhookService";
 
 const router = Router();
 const webhookModel = new MerchantWebhookModel();
@@ -33,6 +38,17 @@ function getUserId(req: Request): string | null {
 }
 
 const URL_REGEX = /^https?:\/\/.+/i;
+
+/** SSRF check for merchant-supplied URLs. Returns an error message, or null if safe. */
+async function checkWebhookUrl(url: string): Promise<string | null> {
+  try {
+    await validateWebhookUrl(url);
+    return null;
+  } catch (err) {
+    if (err instanceof WebhookUrlValidationError) return err.message;
+    throw err;
+  }
+}
 
 function validateCreateBody(body: unknown): { data: CreateWebhookInput; error?: never } | { error: string; data?: never } {
   if (!body || typeof body !== "object") return { error: "Request body required" };
@@ -76,7 +92,7 @@ router.get("/", async (req: Request, res: Response) => {
     const safe = webhooks.map(({ secret: _s, ...w }) => w);
     return res.json({ webhooks: safe, total: safe.length });
   } catch (err) {
-    console.error("[merchant-webhooks] list error", err);
+    logger.error({ err }, "[merchant-webhooks] list error");
     return res.status(500).json({ error: "Internal server error" });
   }
 });
@@ -89,6 +105,9 @@ router.post("/", async (req: Request, res: Response) => {
 
   const validation = validateCreateBody(req.body);
   if (validation.error) return res.status(400).json({ error: validation.error });
+
+  const urlError = await checkWebhookUrl(validation.data!.url);
+  if (urlError) return res.status(400).json({ error: urlError });
 
   try {
     const webhook = await webhookModel.create({ ...validation.data!, userId });
@@ -113,7 +132,7 @@ router.get("/:id", async (req: Request, res: Response) => {
     const { secret: _s, ...safe } = webhook;
     return res.json({ webhook: safe });
   } catch (err) {
-    console.error("[merchant-webhooks] get error", err);
+    logger.error({ err }, "[merchant-webhooks] get error");
     return res.status(500).json({ error: "Internal server error" });
   }
 });
@@ -131,6 +150,8 @@ router.patch("/:id", async (req: Request, res: Response) => {
     if (typeof b.url !== "string" || !URL_REGEX.test(b.url)) {
       return res.status(400).json({ error: "url must be a valid HTTP/HTTPS URL" });
     }
+    const urlError = await checkWebhookUrl(b.url);
+    if (urlError) return res.status(400).json({ error: urlError });
     input.url = b.url;
   }
   if (b.secret !== undefined) {
@@ -175,7 +196,7 @@ router.delete("/:id", async (req: Request, res: Response) => {
     if (!deleted) return res.status(404).json({ error: "Webhook not found" });
     return res.json({ deleted: true });
   } catch (err) {
-    console.error("[merchant-webhooks] delete error", err);
+    logger.error({ err }, "[merchant-webhooks] delete error");
     return res.status(500).json({ error: "Internal server error" });
   }
 });
@@ -225,7 +246,7 @@ router.get("/:id/deliveries", async (req: Request, res: Response) => {
     );
     return res.json({ deliveries: logs, total, limit, offset });
   } catch (err) {
-    console.error("[merchant-webhooks] delivery history error", err);
+    logger.error({ err }, "[merchant-webhooks] delivery history error");
     return res.status(500).json({ error: "Internal server error" });
   }
 });
