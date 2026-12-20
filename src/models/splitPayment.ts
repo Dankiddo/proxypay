@@ -1,4 +1,29 @@
-import { queryRead, queryWrite } from "../config/database";
+import type { PoolClient, QueryResult, QueryResultRow } from "pg";
+import { queryRead, queryWrite, writePool } from "../config/database";
+
+/**
+ * Anything that can run a parameterised query: a transaction-bound
+ * PoolClient. When omitted, model methods fall back to the shared pools.
+ */
+export type SplitPaymentDbClient = Pick<PoolClient, "query">;
+
+/** PostgreSQL error codes that mean "the transaction may succeed if retried". */
+const RETRYABLE_TX_ERROR_CODES = new Set([
+  "40001", // serialization_failure
+  "40P01", // deadlock_detected
+]);
+
+export const SERIALIZABLE_TX_MAX_ATTEMPTS = 3;
+
+function runQuery<T extends QueryResultRow>(
+  client: SplitPaymentDbClient | undefined,
+  text: string,
+  params: unknown[],
+  mode: "read" | "write",
+): Promise<QueryResult<T>> {
+  if (client) return client.query<T>(text, params);
+  return mode === "read" ? queryRead<T>(text, params) : queryWrite<T>(text, params);
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -82,6 +107,55 @@ export interface UpdateRuleInput {
 
 export class SplitPaymentModel {
   // -------------------------------------------------------------------------
+  // Transactions
+  // -------------------------------------------------------------------------
+
+  /**
+   * Run `fn` inside a single SERIALIZABLE transaction on a dedicated
+   * primary-pool connection. Every query issued through the supplied client
+   * either commits together or is rolled back together.
+   *
+   * Serialization failures and deadlocks (40001 / 40P01) are expected under
+   * SERIALIZABLE isolation; the whole unit of work is rolled back and retried
+   * up to SERIALIZABLE_TX_MAX_ATTEMPTS times. Any other error rolls back and
+   * is rethrown immediately.
+   */
+  async runInSerializableTransaction<T>(
+    fn: (client: SplitPaymentDbClient) => Promise<T>,
+  ): Promise<T> {
+    let lastError: unknown;
+
+    for (let attempt = 1; attempt <= SERIALIZABLE_TX_MAX_ATTEMPTS; attempt++) {
+      const client = await writePool.connect();
+      let releaseError: Error | undefined;
+      try {
+        await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+        const result = await fn(client);
+        await client.query("COMMIT");
+        return result;
+      } catch (err) {
+        lastError = err;
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackErr) {
+          // The connection is in an unknown state; destroy it instead of
+          // returning it to the pool.
+          releaseError = rollbackErr as Error;
+        }
+        const code = (err as { code?: string } | null)?.code;
+        if (!code || !RETRYABLE_TX_ERROR_CODES.has(code) || attempt === SERIALIZABLE_TX_MAX_ATTEMPTS) {
+          throw err;
+        }
+      } finally {
+        client.release(releaseError);
+      }
+    }
+
+    // Unreachable: the loop either returns or throws.
+    throw lastError;
+  }
+
+  // -------------------------------------------------------------------------
   // Rules
   // -------------------------------------------------------------------------
 
@@ -146,8 +220,12 @@ export class SplitPaymentModel {
   }
 
   /** Find a rule by its ID including its recipients. */
-  async findRuleById(id: string): Promise<SplitPaymentRule | null> {
-    const ruleResult = await queryRead<SplitPaymentRule>(
+  async findRuleById(
+    id: string,
+    client?: SplitPaymentDbClient,
+  ): Promise<SplitPaymentRule | null> {
+    const ruleResult = await runQuery<SplitPaymentRule>(
+      client,
       `SELECT
          id,
          name,
@@ -159,12 +237,14 @@ export class SplitPaymentModel {
        FROM split_payment_rules
        WHERE id = $1`,
       [id],
+      "read",
     );
 
     const rule = ruleResult.rows[0];
     if (!rule) return null;
 
-    const recipientsResult = await queryRead<SplitPaymentRecipient>(
+    const recipientsResult = await runQuery<SplitPaymentRecipient>(
+      client,
       `SELECT
          id,
          rule_id          AS "ruleId",
@@ -179,6 +259,7 @@ export class SplitPaymentModel {
        WHERE rule_id = $1
        ORDER BY priority ASC, created_at ASC`,
       [id],
+      "read",
     );
 
     return {
@@ -297,11 +378,13 @@ export class SplitPaymentModel {
     transactionId: string,
     ruleId: string | null,
     allocations: CreateLedgerEntryInput[],
+    client?: SplitPaymentDbClient,
   ): Promise<SplitPaymentLedgerEntry[]> {
     const entries: SplitPaymentLedgerEntry[] = [];
 
     for (const alloc of allocations) {
-      const result = await queryWrite<SplitPaymentLedgerEntry>(
+      const result = await runQuery<SplitPaymentLedgerEntry>(
+        client,
         `INSERT INTO split_payment_ledger
            (transaction_id, rule_id, recipient_type, recipient_id, recipient_label,
             split_type, allocated_amount, currency, metadata)
@@ -333,6 +416,7 @@ export class SplitPaymentModel {
           alloc.currency ?? "XAF",
           JSON.stringify(alloc.metadata ?? {}),
         ],
+        "write",
       );
 
       const entry = result.rows[0];
@@ -381,8 +465,10 @@ export class SplitPaymentModel {
     id: string,
     status: SplitPaymentLedgerEntry["status"],
     errorMessage?: string,
+    client?: SplitPaymentDbClient,
   ): Promise<SplitPaymentLedgerEntry | null> {
-    const result = await queryWrite<SplitPaymentLedgerEntry>(
+    const result = await runQuery<SplitPaymentLedgerEntry>(
+      client,
       `UPDATE split_payment_ledger
        SET status        = $2,
            processed_at  = CASE WHEN $2 IN ('completed', 'failed') THEN NOW() ELSE processed_at END,
@@ -406,6 +492,7 @@ export class SplitPaymentModel {
          created_at       AS "createdAt",
          updated_at       AS "updatedAt"`,
       [id, status, errorMessage ?? null],
+      "write",
     );
 
     const row = result.rows[0];
