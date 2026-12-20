@@ -1,4 +1,5 @@
 import { queryRead, queryWrite } from "../config/database";
+import logger from "../utils/logger";
 import { generateReferenceNumber } from "../utils/referenceGenerator";
 import { decodeTransactionCursor } from "../utils/transactionCursor";
 import { encrypt, decrypt, hashSearchValue } from "../utils/encryption";
@@ -456,10 +457,7 @@ export class TransactionModel {
       await Promise.resolve(
         CachedTransactionInvalidation.invalidateUserCaches(data.userId),
       ).catch((err) => {
-        console.warn(
-          "[cache] Failed to invalidate user caches on transaction create",
-          err,
-        );
+        logger.warn({ err }, "[cache] Failed to invalidate user caches on transaction create");
       });
     }
 
@@ -467,19 +465,13 @@ export class TransactionModel {
       await Promise.resolve(
         CachedTransactionInvalidation.invalidateProviderStats(data.provider),
       ).catch((err) => {
-        console.warn(
-          "[cache] Failed to invalidate provider stats on transaction create",
-          err,
-        );
+        logger.warn({ err }, "[cache] Failed to invalidate provider stats on transaction create");
       });
     } else {
       await Promise.resolve(
         CachedTransactionInvalidation.invalidateGeneralStats(),
       ).catch((err) => {
-        console.warn(
-          "[cache] Failed to invalidate general stats on transaction create",
-          err,
-        );
+        logger.warn({ err }, "[cache] Failed to invalidate general stats on transaction create");
       });
     }
 
@@ -558,10 +550,7 @@ export class TransactionModel {
       await Promise.resolve(
         CachedTransactionInvalidation.invalidateUserCaches(row.user_id),
       ).catch((err) => {
-        console.warn(
-          "[cache] Failed to invalidate user caches on transaction status update",
-          err,
-        );
+        logger.warn({ err }, "[cache] Failed to invalidate user caches on transaction status update");
       });
     }
 
@@ -569,19 +558,13 @@ export class TransactionModel {
       await Promise.resolve(
         CachedTransactionInvalidation.invalidateProviderStats(row.provider),
       ).catch((err) => {
-        console.warn(
-          "[cache] Failed to invalidate provider stats on transaction update",
-          err,
-        );
+        logger.warn({ err }, "[cache] Failed to invalidate provider stats on transaction update");
       });
     } else {
       await Promise.resolve(
         CachedTransactionInvalidation.invalidateGeneralStats(),
       ).catch((err) => {
-        console.warn(
-          "[cache] Failed to invalidate general stats on transaction update",
-          err,
-        );
+        logger.warn({ err }, "[cache] Failed to invalidate general stats on transaction update");
       });
     }
 
@@ -590,10 +573,7 @@ export class TransactionModel {
     // key around, otherwise the stale key blocks legitimate retries (#619).
     if (TERMINAL_IDEMPOTENCY_STATUSES.has(status)) {
       await this.releaseIdempotencyKey(id).catch((err) => {
-        console.warn(
-          `[idempotency] Failed to release key for transaction ${id}:`,
-          err instanceof Error ? err.message : err,
-        );
+        logger.warn({ err }, `[idempotency] Failed to release key for transaction ${id}`);
       });
     }
 
@@ -683,6 +663,71 @@ export class TransactionModel {
 
     return {
       processed: res.rows.length,
+      lastId: res.rows.length ? res.rows[res.rows.length - 1].id : null,
+    };
+  }
+
+  /**
+   * Recompute notes search tokens for rows the
+   * trg_transactions_flag_stale_notes_search_tokens trigger flagged: rows
+   * whose notes were written without their tokens. Processes one keyset page
+   * per call; pass the returned lastId back as `afterId`, and stop when
+   * `processed` is 0.
+   *
+   * Each UPDATE only applies if the row's notes still match what was read, so
+   * a concurrent edit is never overwritten with tokens for older notes; such a
+   * row stays flagged (or was re-indexed by its writer) and is retried later.
+   * A row whose notes cannot be decrypted is skipped and left flagged.
+   */
+  async reindexStaleNotesSearchTokens(
+    batchSize = 500,
+    afterId: string | null = null,
+  ): Promise<{
+    processed: number;
+    reindexed: number;
+    failed: number;
+    lastId: string | null;
+  }> {
+    const res = await queryWrite(
+      `SELECT id, notes, admin_notes
+       FROM transactions
+       WHERE notes_search_tokens_stale
+         AND ($1::uuid IS NULL OR id > $1::uuid)
+       ORDER BY id
+       LIMIT $2`,
+      [afterId, batchSize],
+    );
+
+    let reindexed = 0;
+    let failed = 0;
+    for (const row of res.rows) {
+      let tokens: string[];
+      let adminTokens: string[];
+      try {
+        tokens = notesSearchTokens(decrypt(row.notes ?? null));
+        adminTokens = notesSearchTokens(decrypt(row.admin_notes ?? null));
+      } catch {
+        failed++;
+        continue;
+      }
+
+      const update = await queryWrite(
+        `UPDATE transactions
+         SET notes_search_tokens = $1,
+             admin_notes_search_tokens = $2,
+             notes_search_tokens_stale = false
+         WHERE id = $3
+           AND notes IS NOT DISTINCT FROM $4
+           AND admin_notes IS NOT DISTINCT FROM $5`,
+        [tokens, adminTokens, row.id, row.notes, row.admin_notes],
+      );
+      reindexed += update.rowCount ?? 0;
+    }
+
+    return {
+      processed: res.rows.length,
+      reindexed,
+      failed,
       lastId: res.rows.length ? res.rows[res.rows.length - 1].id : null,
     };
   }

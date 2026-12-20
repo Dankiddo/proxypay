@@ -138,4 +138,73 @@ describe("TransactionModel notes search", () => {
       "tx-1",
     ]);
   });
+
+  it("reindexes rows flagged stale and clears the flag only if notes are unchanged", async () => {
+    mockQueryWrite
+      .mockResolvedValueOnce({
+        rows: [
+          { id: "tx-1", notes: "enc(Vault deposit)", admin_notes: null },
+          { id: "tx-2", notes: null, admin_notes: "enc(Escalated)" },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+      // tx-2's notes changed concurrently: the guarded UPDATE matches nothing.
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 });
+
+    const result = await model.reindexStaleNotesSearchTokens(10);
+
+    expect(result).toEqual({
+      processed: 2,
+      reindexed: 1,
+      failed: 0,
+      lastId: "tx-2",
+    });
+    const [selectSql, selectParams] = mockQueryWrite.mock.calls[0];
+    expect(selectSql).toMatch(/WHERE notes_search_tokens_stale/);
+    expect(selectParams).toEqual([null, 10]);
+
+    const [updateSql, updateParams] = mockQueryWrite.mock.calls[1];
+    expect(updateSql).toMatch(/notes_search_tokens_stale = false/);
+    expect(updateSql).toMatch(/notes IS NOT DISTINCT FROM \$4/);
+    expect(updateParams).toEqual([
+      ["hash:notes:vault", "hash:notes:deposit"],
+      [],
+      "tx-1",
+      "enc(Vault deposit)",
+      null,
+    ]);
+  });
+
+  it("skips rows whose notes cannot be decrypted and leaves them flagged", async () => {
+    const encryption = jest.requireMock("../../src/utils/encryption");
+    const originalDecrypt = encryption.decrypt;
+    encryption.decrypt = (value: unknown) => {
+      if (value === "corrupt") throw new Error("PII decryption failed");
+      return originalDecrypt(value);
+    };
+    try {
+      mockQueryWrite
+        .mockResolvedValueOnce({
+          rows: [
+            { id: "tx-1", notes: "corrupt", admin_notes: null },
+            { id: "tx-2", notes: "enc(Late fee)", admin_notes: null },
+          ],
+        })
+        .mockResolvedValue({ rows: [], rowCount: 1 });
+
+      const result = await model.reindexStaleNotesSearchTokens(10);
+
+      expect(result).toEqual({
+        processed: 2,
+        reindexed: 1,
+        failed: 1,
+        lastId: "tx-2",
+      });
+      // One SELECT and one UPDATE (for tx-2 only).
+      expect(mockQueryWrite).toHaveBeenCalledTimes(2);
+      expect(mockQueryWrite.mock.calls[1][1][2]).toBe("tx-2");
+    } finally {
+      encryption.decrypt = originalDecrypt;
+    }
+  });
 });
