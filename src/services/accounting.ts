@@ -8,6 +8,7 @@ import {
   removeAccountingTokenRefreshJob,
 } from "../queue/accountingTokenRefreshQueue";
 import logger from "../utils/logger";
+import { withRetry, WithRetryOptions } from "./retry";
 
 export enum AccountingProvider {
   QUICKBOOKS = "quickbooks",
@@ -1194,6 +1195,50 @@ export class AccountingService {
   }
 
   // Provider-specific sync implementations
+  /**
+   * Backoff for writes to QuickBooks/Xero. Transient failures (network errors,
+   * timeouts, 429, 5xx) are retried with capped exponential backoff and full
+   * jitter: delays are drawn from [0, 1s], [0, 2s], [0, 4s], [0, 8s], each
+   * capped at 30s. Permanent errors (4xx such as 400/401) fail immediately.
+   */
+  static syncRetryOptions: Pick<
+    WithRetryOptions,
+    "maxAttempts" | "baseDelayMs" | "maxDelayMs" | "jitter"
+  > = {
+    maxAttempts: 5,
+    baseDelayMs: 1_000,
+    maxDelayMs: 30_000,
+    jitter: "full",
+  };
+
+  /**
+   * Sends a journal write to the accounting provider with retries. One
+   * idempotency key is used for every attempt, so a request that reached the
+   * provider but whose response was lost is not booked twice on retry.
+   */
+  private async sendJournalWithRetry(
+    connection: AccountingConnection,
+    send: (idempotencyKey: string) => Promise<unknown>,
+  ): Promise<void> {
+    const idempotencyKey = uuidv4();
+    await withRetry(() => send(idempotencyKey), {
+      ...AccountingService.syncRetryOptions,
+      provider: connection.provider,
+      onRetry: ({ attempt, error }) => {
+        logger.warn(
+          {
+            connectionId: connection.id,
+            provider: connection.provider,
+            attempt,
+            maxAttempts: AccountingService.syncRetryOptions.maxAttempts,
+            err: error,
+          },
+          "Accounting sync request failed with a transient error, retrying",
+        );
+      },
+    });
+  }
+
   private async syncPnLToQuickBooks(
     connection: AccountingConnection,
     pnlData: PnLData,
@@ -1232,15 +1277,18 @@ export class AccountingService {
     };
 
     try {
-      await axios.post(
-        `https://quickbooks.api.intuit.com/v3/company/${connectionData!.realmId}/journalentry`,
-        journalEntry,
-        {
-          headers: {
-            Authorization: `Bearer ${connectionData!.accessToken}`,
-            "Content-Type": "application/json",
+      await this.sendJournalWithRetry(connection, (requestId) =>
+        axios.post(
+          `https://quickbooks.api.intuit.com/v3/company/${connectionData!.realmId}/journalentry`,
+          journalEntry,
+          {
+            params: { requestid: requestId },
+            headers: {
+              Authorization: `Bearer ${connectionData!.accessToken}`,
+              "Content-Type": "application/json",
+            },
           },
-        },
+        ),
       );
 
       syncLog.recordsProcessed = 1;
@@ -1278,16 +1326,19 @@ export class AccountingService {
     };
 
     try {
-      await axios.put(
-        "https://api.xero.com/api.xro/2.0/ManualJournals",
-        journalEntry,
-        {
-          headers: {
-            Authorization: `Bearer ${connectionData!.accessToken}`,
-            "Xero-tenant-id": connectionData!.tenantId,
-            "Content-Type": "application/json",
+      await this.sendJournalWithRetry(connection, (idempotencyKey) =>
+        axios.put(
+          "https://api.xero.com/api.xro/2.0/ManualJournals",
+          journalEntry,
+          {
+            headers: {
+              Authorization: `Bearer ${connectionData!.accessToken}`,
+              "Xero-tenant-id": connectionData!.tenantId,
+              "Idempotency-Key": idempotencyKey,
+              "Content-Type": "application/json",
+            },
           },
-        },
+        ),
       );
 
       syncLog.recordsProcessed = 1;
@@ -1325,15 +1376,18 @@ export class AccountingService {
     };
 
     try {
-      await axios.post(
-        `https://quickbooks.api.intuit.com/v3/company/${connectionData!.realmId}/journalentry`,
-        journalEntry,
-        {
-          headers: {
-            Authorization: `Bearer ${connectionData!.accessToken}`,
-            "Content-Type": "application/json",
+      await this.sendJournalWithRetry(connection, (requestId) =>
+        axios.post(
+          `https://quickbooks.api.intuit.com/v3/company/${connectionData!.realmId}/journalentry`,
+          journalEntry,
+          {
+            params: { requestid: requestId },
+            headers: {
+              Authorization: `Bearer ${connectionData!.accessToken}`,
+              "Content-Type": "application/json",
+            },
           },
-        },
+        ),
       );
 
       syncLog.recordsProcessed = feeData.length;
@@ -1365,16 +1419,19 @@ export class AccountingService {
     };
 
     try {
-      await axios.put(
-        "https://api.xero.com/api.xro/2.0/ManualJournals",
-        journalEntry,
-        {
-          headers: {
-            Authorization: `Bearer ${connectionData!.accessToken}`,
-            "Xero-tenant-id": connectionData!.tenantId,
-            "Content-Type": "application/json",
+      await this.sendJournalWithRetry(connection, (idempotencyKey) =>
+        axios.put(
+          "https://api.xero.com/api.xro/2.0/ManualJournals",
+          journalEntry,
+          {
+            headers: {
+              Authorization: `Bearer ${connectionData!.accessToken}`,
+              "Xero-tenant-id": connectionData!.tenantId,
+              "Idempotency-Key": idempotencyKey,
+              "Content-Type": "application/json",
+            },
           },
-        },
+        ),
       );
 
       syncLog.recordsProcessed = feeData.length;
