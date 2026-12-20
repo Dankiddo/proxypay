@@ -1,4 +1,6 @@
 import { pool } from "../config/database";
+import { normalizeAuditLogPagination } from "./auditLogPagination";
+import logger from "./logger";
 
 /**
  * Audit event metadata passed alongside the required userId and reason.
@@ -46,11 +48,11 @@ export const logAuditEvent = async (
       meta?.userAgent ?? null,
     ]);
   } catch (error) {
-    console.error("[AuditLog] Failed to write audit event:", {
+    logger.error({
       userId,
       reason,
       error,
-    });
+    }, "[AuditLog] Failed to write audit event:");
   }
 };
 
@@ -58,15 +60,16 @@ export const logAuditEvent = async (
  * Query audit log entries for a given user, ordered by most recent first.
  *
  * @param userId – user to fetch events for
- * @param limit  – max rows to return (default 100)
+ * @param limit  – max rows to return (default 100, capped at 1000)
  * @param offset – row offset for pagination (default 0)
  * @returns Array of audit log rows
  */
 export const queryAuditEvents = async (
   userId: string,
-  limit: number = 100,
-  offset: number = 0,
+  limit?: number,
+  offset?: number,
 ): Promise<Record<string, unknown>[]> => {
+  const page = normalizeAuditLogPagination(limit, offset);
   try {
     const query = `
       SELECT id, admin_id AS "userId", action, resource, diff, ip_address AS "ipAddress",
@@ -76,13 +79,13 @@ export const queryAuditEvents = async (
       ORDER BY created_at DESC
       LIMIT $2 OFFSET $3
     `;
-    const result = await pool.query(query, [userId, limit, offset]);
+    const result = await pool.query(query, [userId, page.limit, page.offset]);
     return result.rows;
   } catch (error) {
-    console.error("[AuditLog] Failed to query audit events:", {
+    logger.error({
       userId,
       error,
-    });
+    }, "[AuditLog] Failed to query audit events:");
     return [];
   }
 };
@@ -151,11 +154,11 @@ export const logBulkAdminAudit = async (
       ],
     );
   } catch (error) {
-    console.error("[AuditLog] Failed to write bulk audit event:", {
+    logger.error({
       adminId: input.adminId,
       action: input.action,
       error,
-    });
+    }, "[AuditLog] Failed to write bulk audit event:");
   }
 };
 
@@ -226,11 +229,12 @@ export const searchAuditLogs = async (
   }
 
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-  const limit = Math.min(
-    Math.max(filters.limit ?? DEFAULT_AUDIT_LOG_LIMIT, 1),
-    MAX_AUDIT_LOG_LIMIT,
+  // Also guards against NaN from unparseable query strings.
+  const { limit, offset } = normalizeAuditLogPagination(
+    filters.limit,
+    filters.offset,
+    { defaultLimit: DEFAULT_AUDIT_LOG_LIMIT, maxLimit: MAX_AUDIT_LOG_LIMIT },
   );
-  const offset = Math.max(filters.offset ?? 0, 0);
 
   const totalResult = await pool.query(
     `SELECT COUNT(*)::int AS total FROM audit_logs ${where}`,
