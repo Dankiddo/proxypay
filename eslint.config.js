@@ -1,6 +1,8 @@
 // @ts-check
+const path = require("path");
 const tsPlugin = require("@typescript-eslint/eslint-plugin");
 const tsParser = require("@typescript-eslint/parser");
+const sqlInterpolationRule = require("./eslint-rules/no-sql-interpolation");
 
 /** @type {import("eslint").Linter.Config[]} */
 module.exports = [
@@ -48,6 +50,11 @@ module.exports = [
     },
     plugins: {
       "@typescript-eslint": tsPlugin,
+      security: {
+        rules: {
+          "no-sql-interpolation": sqlInterpolationRule,
+        },
+      },
     },
     rules: {
       // eslint:recommended equivalents
@@ -69,6 +76,8 @@ module.exports = [
         { argsIgnorePattern: "^_" },
       ],
       "@typescript-eslint/no-explicit-any": "warn",
+      // Prevent SQL injection via string interpolation in query strings
+      "security/no-sql-interpolation": "error",
     },
   },
   // Test files — disable type-aware linting (tests excluded from tsconfig.json)
