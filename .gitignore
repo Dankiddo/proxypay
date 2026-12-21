@@ -124,3 +124,17 @@ scratch/
 
 # Local generated CLI/SDK stubs not part of the source tree
 cli/dist/
+
+# Generated API / SDK artifacts (never commit auto-generated output)
+sdk/dist/
+sdk/generated/
+openapi-generated/
+
+# Pact generated files
+pacts/
+
+# Debug logs
+lerna-debug.log*
+
+# Compiled JS from TS source (use dist/ output only)
+**/*.js.map

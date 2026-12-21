@@ -4,6 +4,7 @@ import crypto from "crypto";
 import path from "path";
 import sharp from "sharp";
 import { KYC_DOCUMENT_UPLOAD_LIMITS } from "../config/uploadLimits";
+import logger from "../utils/logger";
 
 /**
  * Allowed file types for KYC documents
@@ -22,15 +23,20 @@ const MAX_FILE_SIZE = KYC_DOCUMENT_UPLOAD_LIMITS.maxFileSizeBytes;
 const MAX_UPLOAD_FILE_SIZE = 10 * 1024 * 1024;
 
 /**
- * File filter to validate file types
+ * File filter to validate file types.
+ * Rejects files whose declared MIME type is not in the allowed list so
+ * disallowed uploads never reach memory storage.
  */
 const fileFilter = (
   req: Request,
   file: Express.Multer.File,
   cb: multer.FileFilterCallback,
 ) => {
-  // Accept file at middleware stage; route-level validation returns controlled errors.
-  cb(null, true);
+  if (ALLOWED_MIME_TYPES.includes(file.mimetype)) {
+    cb(null, true);
+  } else {
+    cb(new multer.MulterError("LIMIT_UNEXPECTED_FILE", file.fieldname));
+  }
 };
 
 /**
@@ -184,7 +190,7 @@ export const optimizeProfileImage = async (
 
     next();
   } catch (error) {
-    console.error("Image optimization error:", error);
+    logger.error({ err: error }, "Image optimization error");
     res.status(500).json({ error: "Failed to optimize image before upload" });
   }
 };
