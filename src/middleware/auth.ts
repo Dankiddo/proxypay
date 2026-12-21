@@ -22,6 +22,65 @@ export interface AuthRequest extends Request {
 }
 
 const SAFE_IMPERSONATION_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const SAFE_CSRF_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const CSRF_SESSION_PREFIX = "csrf:session:";
+
+function isBrowserContext(req: Request): boolean {
+  const userAgent = req.get("user-agent") ?? "";
+  return userAgent.includes("Mozilla");
+}
+
+async function validateCsrfToken(req: Request, res: Response): Promise<boolean> {
+  if (SAFE_CSRF_METHODS.has(req.method.toUpperCase())) {
+    return true;
+  }
+
+  if (!isBrowserContext(req)) {
+    return true;
+  }
+
+  const csrfToken = req.header("X-CSRF-Token");
+  if (!csrfToken) {
+    res.status(403).json({
+      error: "Forbidden",
+      message: "Missing CSRF token",
+    });
+    return false;
+  }
+
+  const sessionId =
+    req.header("X-Session-ID") ??
+    (req as any).sessionID ??
+    (req as any).session?.id;
+
+  if (!sessionId) {
+    res.status(403).json({
+      error: "Forbidden",
+      message: "Missing session for CSRF validation",
+    });
+    return false;
+  }
+
+  try {
+    const expected = await redisClient.get(`${CSRF_SESSION_PREFIX}${sessionId}`);
+    if (!expected || expected !== csrfToken) {
+      res.status(403).json({
+        error: "Forbidden",
+        message: "Invalid CSRF token",
+      });
+      return false;
+    }
+  } catch (err) {
+    console.error("[CSRF] session lookup failed:", err);
+    res.status(403).json({
+      error: "Forbidden",
+      message: "Unable to validate CSRF token",
+    });
+    return false;
+  }
+
+  return true;
+}
 
 function logImpersonationEvent(
   event: "IMPERSONATION_MUTATION_BLOCKED",
@@ -85,6 +144,10 @@ export const requireAuth = async (
   res: Response,
   next: NextFunction,
 ) => {
+  if (!(await validateCsrfToken(req, res))) {
+    return;
+  }
+
   const apiKey = req.header("X-API-Key");
 
   if (apiKey) {
@@ -141,7 +204,9 @@ export const requireAuth = async (
         scopes: claims.scope.split(/\s+/).filter(Boolean),
       };
       return next();
-    } catch {
+    } catch (err) {
+      // Log OAuth verification failure before falling through to SEP-10
+      console.debug("OAuth verification failed", err);
       // If OAuth fails, try admin SEP-10 token
       try {
         const adminSep10Service = getAdminSep10Service();
@@ -255,6 +320,10 @@ export async function authenticateToken(
   res: Response,
   next: NextFunction,
 ): Promise<void> {
+  if (!(await validateCsrfToken(req, res))) {
+    return;
+  }
+
   const authHeader = req.headers.authorization;
   const token = authHeader && authHeader.split(" ")[1]; // Bearer TOKEN
 
@@ -271,82 +340,4 @@ export async function authenticateToken(
       token,
       createSessionBinding(req.header("X-Device-ID"), req.get("user-agent")),
     );
-    if (rejectMutationDuringImpersonation(req, res, decoded)) {
-      return;
-    }
-
-    // IP Geofencing validation
-    const geoAccess = await evaluateGeoLoginAccess(req);
-    if (!geoAccess.allowed) {
-      res.status(403).json({
-        error: "Access denied",
-        message: geoAccess.reason || "Access from this region is not permitted",
-      });
-      return;
-    }
-
-    req.jwtUser = decoded;
-    
-    // Check account status (frozen/suspended) before allowing request
-    await checkAccountStatus(req, res, next);
-  } catch (error) {
-    if (error instanceof Error) {
-      if (error.message === "Token has expired") {
-        res.status(401).json({
-          error: "Token expired",
-          message: "Please log in again",
-        });
-      } else if (error.message === "Invalid token") {
-        res.status(401).json({
-          error: "Invalid token",
-          message: "Token is malformed or tampered with",
-        });
-      } else {
-        res.status(401).json({
-          error: "Authentication failed",
-          message: error.message,
-        });
-      }
-    } else {
-      res.status(401).json({
-        error: "Authentication failed",
-        message: "Unknown error occurred",
-      });
-    }
-  }
-}
-
-/**
- * Optional JWT authentication middleware that attaches user information
- * if a valid token is present, but doesn't block requests without tokens
- */
-export function optionalAuthentication(
-  req: Request,
-  res: Response,
-  next
-
-  if (!token) {
-    next();
-    return;
-  }
-
-  try {
-    const decoded = verifyToken(token);
-    if (rejectMutationDuringImpersonation(req, res, decoded)) {
-      return;
-    }
-    req.jwtUser = decoded;
-  } catch {
-    // Silently ignore token errors for optional authentication
-    // The request can proceed without user information
-  }
-
-  next();
-}
-
-export async function verifyTokenStateful(token: string, binding?: string): Promise<JWTPayload> {
-  // Run standard cryptographic verification
-  const decoded = verifyToken(token);
- 
-
-/* … truncated 943 chars — edit only what you need near the top … */
+    if (reje

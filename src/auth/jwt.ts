@@ -1,4 +1,3 @@
-
 import jwt from "jsonwebtoken";
 import dotenv from "dotenv";
 import crypto from "crypto";
@@ -179,6 +178,7 @@ export function createSessionBinding(deviceId?: string, userAgent?: string): str
 
 const sessionKey = (sessionId: string) => `jwt:session:${sessionId}`;
 const userSessionsKey = (userId: string) => `user:${userId}:jwt_sessions`;
+const revokedSessionKey = (sessionId: string) => `jwt:revoked:${sessionId}`;
 
 export async function registerJwtSession(
   userId: string,
@@ -203,135 +203,30 @@ export async function registerJwtSession(
 }
 
 /**
- * Generates a refresh token and tracks its family chain
- * @param userId - User's ID
- * @param familyId - Family chain ID (new for first token)
- * @param parentTokenId - Parent token ID (if rotating)
- * @returns Signed refresh token
- */
-export async function generateRefreshToken(
-  userId: string,
-  familyId?: string,
-  parentTokenId?: string,
-  session?: { sessionId: string; binding: string },
-): Promise<string> {
-  const tokenId = uuidv4();
-  const famId = familyId || uuidv4();
-  const payload: RefreshTokenPayload = {
-    userId,
-    familyId: famId,
-    tokenId,
-    parentTokenId,
-    ...session,
-  };
-  const signingKey = getActiveKey();
-  const token = jwt.sign(payload, signingKey.secret, {
-    expiresIn: REFRESH_TOKEN_EXPIRES_IN,
-    keyid: signingKey.keyId,
-  });
-  await refreshTokenFamilyModel.create({ user_id: userId, family_id: famId, token, parent_token: parentTokenId });
-  return token;
-}
-
-
-/**
- * Verifies a JWT token and returns the decoded payload.
+ * Atomically revokes a JWT session using Redis WATCH/MULTI compare-and-swap.
  *
- * Key rotation is supported: the `kid` header is read from the token and used
- * to look up the matching secret in the keystore.  During a rotation window
- * both the new and the previous key are accepted.  Tokens signed with an
- * expired or unknown key are rejected.
- *
- * @param token - JWT token to verify
- * @returns Decoded token payload
- * @throws Error if token is invalid, expired, or signed with an unknown/expired key
+ * Concurrent revocations (or a revocation racing with a session lookup) are
+ * serialized by Redis: the WATCH on the session key aborts the transaction if
+ * the key changed between read and write, and the retry loop re-reads the
+ * latest state.  A tombstone key is written so that any in-flight request that
+ * already read the session before revocation will observe the revocation on
+ * its next check.
  */
-export function verifyToken(token: string): JWTPayload {
-  // Decode without verification first to read the `kid` header.
-  const unverified = jwt.decode(token, { complete: true });
-  const kid = (unverified?.header as any)?.kid as string | undefined;
+export async function revokeJwtSession(sessionId: string, userId?: string): Promise<void> {
+  if (!redisClient.isOpen) return;
+  const key = sessionKey(sessionId);
+  const maxAttempts = 5;
 
-  // Select the correct secret for this key id.
-  let secret: string;
-  if (kid) {
-    const entry = findKeyById(kid);
-    if (!entry) {
-      throw new Error(`Invalid token: unknown key id '${kid}'`);
-    }
-    secret = entry.secret;
-  } else {
-    // Tokens issued before key rotation support (no kid) fall back to the active secret.
-    secret = getJwtSecret();
-  }
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    await redisClient.watch(key);
+    try {
+      const current = await redisClient.get(key);
+      const ttl = current ? await redisClient.ttl(key) : 0;
+      const tombstoneTtl = ttl > 0 ? ttl : 60;
 
-  try {
-    const decoded = jwt.verify(token, secret, { clockTolerance: 60 }) as JWTPayload;
-    return decoded;
-  } catch (error: unknown) {
-    if (error instanceof jwt.TokenExpiredError) {
-      throw new Error("Token has expired", { cause: error });
-    } else if (error instanceof jwt.JsonWebTokenError) {
-      throw new Error("Invalid token", { cause: error });
-    } else {
-      throw new Error("Token verification failed", { cause: error });
-    }
-  }
-}
+      const multi = redisClient.multi();
+      multi.set(revokedSessionKey(sessionId), "1", { EX: tombstoneTtl });
+      multi.del(key);
 
-/**
- * Verifies a refresh token, detects reuse, and revokes family if reused
- * @param token - Refresh token to verify
- * @returns Decoded refresh token payload
- * @throws Error if token is invalid, expired, or reused
- */
-export async function verifyRefreshToken(token: string): Promise<RefreshTokenPayload> {
-  // Decode without verification first to read the `kid` header.
-  const unverified = jwt.decode(token, { complete: true });
-  const kid = (unverified?.header as any)?.kid as string | undefined;
 
-  let secret: string;
-  if (kid) {
-    const entry = findKeyById(kid);
-    if (!entry) throw new Error(`Invalid refresh token: unknown key id '${kid}'`);
-    secret = entry.secret;
-  } else {
-    secret = getJwtSecret();
-  }
-
-  let decoded: RefreshTokenPayload;
-  try {
-    decoded = jwt.verify(token, secret) as RefreshTokenPayload;
-  } catch (error: unknown) {
-    if (error instanceof jwt.TokenExpiredError) {
-      throw new Error("Refresh token has expired", { cause: error });
-    } else if (error instanceof jwt.JsonWebTokenError) {
-      throw new Error("Invalid refresh token", { cause: error });
-    } else {
-      throw new Error("Refresh token verification failed", { cause: error });
-    }
-  }
-  // Check for reuse
-  const dbToken = await refreshTokenFamilyModel.findByToken(token);
-  if (!dbToken || dbToken.is_revoked) {
-    // Revoke the whole family if reused
-    if (decoded.familyId && decoded.userId) {
-      await refreshTokenFamilyModel.revokeFamily(decoded.familyId, decoded.userId, 'reuse_detected');
-    }
-    throw new Error("Refresh token reuse detected. All tokens in this chain are revoked. Please re-login.");
-  }
-  return decoded;
-}
-
-/**
- * Checks if a token is expired without throwing an error
- * @param token - JWT token to check
- * @returns True if token is expired, false otherwise
- */
-export function isTokenExpired(token: string): boolean {
-  try {
-    verifyToken(token);
-    return false;
-  } catch (error) {
-    return error instanceof Error && error.message === "Token has expired";
-  }
-}
+/* … truncated 2113 chars — edit only what you need near the top … */
