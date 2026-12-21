@@ -27,3 +27,9 @@ ProxyPay is a service that bridges Mobile Money (like MTN, Vodafone, etc.) with
 
 <!-- handsoff-issue-1012 -->
 - #1012: Status state machine allows invalid transitions
+
+<!-- handsoff-issue-1033 -->
+- #1033: Rate limit key collision between users and IPs
+
+<!-- handsoff-issue-1035 -->
+- #1035: Recovery endpoint rate limit window too generous
