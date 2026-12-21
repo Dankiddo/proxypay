@@ -27,20 +27,32 @@ dbDrMode.set(isDRMode() ? 1 : 0);
 const productionSsl =
   process.env.NODE_ENV === "production" ? { rejectUnauthorized: true } : undefined;
 
-const requestTimeoutMs = Number(process.env.REQUEST_TIMEOUT_MS);
-const configuredStatementTimeoutMs = Number(process.env.DB_STATEMENT_TIMEOUT_MS);
-const statementTimeoutMs =
-  Number.isSafeInteger(configuredStatementTimeoutMs) &&
-  configuredStatementTimeoutMs > 0
-    ? configuredStatementTimeoutMs
-    : Math.max(
-        1,
-        Math.floor(
-          (Number.isSafeInteger(requestTimeoutMs) && requestTimeoutMs > 0
-            ? requestTimeoutMs
-            : 30000) * 0.9,
-        ),
-      );
+function readInt(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? Math.floor(parsed) : fallback;
+}
+
+const PRIMARY_POOL_MAX = Math.max(1, readInt("DB_POOL_MAX", 20));
+const PRIMARY_POOL_MIN = Math.max(
+  0,
+  Math.min(readInt("DB_POOL_MIN", 5), PRIMARY_POOL_MAX),
+);
+const REPLICA_POOL_MAX = Math.max(1, readInt("DB_REPLICA_POOL_MAX", PRIMARY_POOL_MAX));
+const REPLICA_POOL_MIN = Math.max(
+  0,
+  Math.min(readInt("DB_REPLICA_POOL_MIN", 5), REPLICA_POOL_MAX),
+);
+const POOL_IDLE_TIMEOUT_MS = readInt("DB_POOL_IDLE_TIMEOUT_MS", 30000);
+const PRIMARY_FAILURE_THRESHOLD = Math.max(
+  1,
+  readInt("DB_PRIMARY_FAILURE_THRESHOLD", 5),
+);
+const PRIMARY_PROBE_INTERVAL_MS = Math.max(
+  1000,
+  readInt("DB_PRIMARY_PROBE_INTERVAL_MS", 10000),
+);
 
 // Configuration for slow query logging
 const SLOW_QUERY_THRESHOLD_MS = parseInt(
@@ -277,10 +289,10 @@ const DB_POOL_MONITOR_INTERVAL_MS = readPoolNumber(
  */
 export const pool = new Pool({
   connectionString: IS_SANDBOX ? (SANDBOX_DATABASE_URL || DATABASE_URL) : DATABASE_URL,
-  max: DB_POOL_MAX,
-  idleTimeoutMillis: DB_POOL_IDLE_TIMEOUT_MS,
-  connectionTimeoutMillis: DB_POOL_CONNECTION_TIMEOUT_MS,
-  statement_timeout: statementTimeoutMs,
+  max: PRIMARY_POOL_MAX,
+  min: PRIMARY_POOL_MIN,
+  idleTimeoutMillis: POOL_IDLE_TIMEOUT_MS,
+  connectionTimeoutMillis: 500,
   ssl: productionSsl,
 });
 
@@ -417,6 +429,75 @@ const replicaPools: Pool[] = replicaUrls.map(
     }),
 );
 
+let primaryHealthy = true;
+let consecutivePrimaryFailures = 0;
+let primaryProbeTimer: NodeJS.Timeout | null = null;
+let isProbingPrimary = false;
+
+export function isPrimaryHealthy(): boolean {
+  return primaryHealthy;
+}
+
+async function probePrimary(): Promise<void> {
+  if (isProbingPrimary) return;
+  isProbingPrimary = true;
+  try {
+    const client = await pool.connect();
+    try {
+      await client.query("SELECT 1");
+    } finally {
+      client.release();
+    }
+    handlePrimarySuccess();
+  } catch (error) {
+    console.warn("Primary database probe failed:", error);
+  } finally {
+    isProbingPrimary = false;
+  }
+}
+
+function handlePrimaryFailure(): void {
+  consecutivePrimaryFailures += 1;
+  if (consecutivePrimaryFailures < PRIMARY_FAILURE_THRESHOLD || !primaryHealthy) return;
+
+  primaryHealthy = false;
+  console.warn(
+    `Primary database unavailable after ${consecutivePrimaryFailures} consecutive failures; routing writes to read replica`,
+  );
+  if (!primaryProbeTimer) {
+    primaryProbeTimer = setInterval(() => {
+      void probePrimary();
+    }, PRIMARY_PROBE_INTERVAL_MS);
+    primaryProbeTimer.unref?.();
+  }
+}
+
+function handlePrimarySuccess(): void {
+  if (primaryHealthy) {
+    consecutivePrimaryFailures = 0;
+    return;
+  }
+
+  primaryHealthy = true;
+  consecutivePrimaryFailures = 0;
+  if (primaryProbeTimer) {
+    clearInterval(primaryProbeTimer);
+    primaryProbeTimer = null;
+  }
+  console.warn("Primary database recovered; restoring write traffic");
+}
+
+pool.on("error", (error) => {
+  console.warn("Primary database pool error:", error);
+  handlePrimaryFailure();
+});
+
+replicaPools.forEach((replicaPool) => {
+  replicaPool.on("error", (error) => {
+    console.warn("Read replica pool error:", error);
+  });
+});
+
 // Track which replica to use next for round-robin load balancing
 let replicaIndex = 0;
 
@@ -541,7 +622,23 @@ export async function queryWrite<T extends import("pg").QueryResultRow = any>(
   text: string,
   params?: unknown[],
 ): Promise<import("pg").QueryResult<T>> {
-  return writePool.query<T>(text, params);
+  if (!primaryHealthy) {
+    const replicaPool = getNextReplicaPool();
+    if (!replicaPool) {
+      throw new Error("Primary database unavailable and no read replica configured");
+    }
+    console.warn("Primary database unavailable; routing write to read replica");
+    return replicaPool.query<T>(text, params);
+  }
+
+  try {
+    const result = await pool.query<T>(text, params);
+    handlePrimarySuccess();
+    return result;
+  } catch (error) {
+    handlePrimaryFailure();
+    throw error;
+  }
 }
 
 /**

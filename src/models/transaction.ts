@@ -1,3 +1,4 @@
+import { PoolClient } from "pg";
 import { queryRead, queryWrite } from "../config/database";
 import { generateReferenceNumber } from "../utils/referenceGenerator";
 import { decodeTransactionCursor } from "../utils/transactionCursor";
@@ -410,44 +411,44 @@ export class TransactionModel {
     };
   }
 
-  async create(data: any) {
+  async create(data: any, client?: PoolClient) {
     validateTags(data.tags ?? []);
     const metadata = validateMetadata(data.metadata);
     const ref = await generateReferenceNumber();
 
-    const result = await queryWrite(
-      `INSERT INTO transactions (
+    const query = `INSERT INTO transactions (
         reference_number, provider_reference, type, amount, currency,
         original_amount, converted_amount, phone_number, provider,
         phone_search_tokens, stellar_address, status, tags, notes, user_id,
         idempotency_key, idempotency_expires_at, metadata, location_metadata,
         notes_search_tokens
       ) VALUES (
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20
-      ) RETURNING *`,
-      [
-        ref,
-        data.providerReference ?? null,
-        data.type,
-        data.amount,
-        data.currency ?? "USD",
-        data.originalAmount ?? data.amount,
-        data.convertedAmount ?? null,
-        encrypt(data.phoneNumber),
-        data.provider,
-        phoneSearchTokens(data.phoneNumber),
-        encrypt(data.stellarAddress), // ✅ FIXED BUG HERE
-        data.status,
-        data.tags ?? [],
-        encrypt(data.notes ?? null),
-        data.userId ?? null,
-        data.idempotencyKey ?? null,
-        data.idempotencyExpiresAt ?? null,
-        JSON.stringify(metadata),
-        data.locationMetadata ? JSON.stringify(data.locationMetadata) : null,
-        notesSearchTokens(data.notes),
-      ],
-    );
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18
+      ) RETURNING *`;
+    const params = [
+      ref,
+      data.providerReference ?? null,
+      data.type,
+      data.amount,
+      data.currency ?? "USD",
+      data.originalAmount ?? data.amount,
+      data.convertedAmount ?? null,
+      encrypt(data.phoneNumber),
+      data.provider,
+      encrypt(data.stellarAddress), // ✅ FIXED BUG HERE
+      data.status,
+      data.tags ?? [],
+      encrypt(data.notes ?? null),
+      data.userId ?? null,
+      data.idempotencyKey ?? null,
+      data.idempotencyExpiresAt ?? null,
+      JSON.stringify(metadata),
+      data.locationMetadata ? JSON.stringify(data.locationMetadata) : null,
+    ];
+
+    const result = client
+      ? await client.query(query, params)
+      : await queryWrite(query, params);
 
     const transaction = mapTransactionRow(result.rows[0]);
 

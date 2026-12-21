@@ -54,6 +54,12 @@ Thumbs.db
 tests/load/results/*.json
 benchmarks/results/*.json
 
+# Test snapshots
+testsnapshot
+testsnapshot/
+*testsnapshot*
+test_snapshots/
+
 # Temporary files
 *.tmp
 *.temp
