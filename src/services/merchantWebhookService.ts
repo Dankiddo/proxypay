@@ -1,10 +1,13 @@
 import { createHmac, timingSafeEqual } from "crypto";
+import { lookup as dnsLookup } from "dns/promises";
+import ipaddr from "ipaddr.js";
 import {
   MerchantWebhookModel,
   MerchantWebhook,
   WebhookDeliveryLog,
 } from "../models/merchantWebhook";
 import { capturePersistentFailure } from "../queue/dlq";
+import logger from "../utils/logger";
 import { SAMPLE_WEBHOOK_PAYLOAD } from "../routes/webhooks";
 import {
   checkWebhookRateLimit,
@@ -114,6 +117,119 @@ export function verifyWebhookSignature(
   }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// SSRF protection for merchant-supplied webhook URLs
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Hostnames that must never be targeted, regardless of what they resolve to. */
+const BLOCKED_HOSTNAMES = new Set([
+  "localhost",
+  "metadata",
+  "metadata.google.internal",
+  "metadata.goog",
+  "instance-data",
+  "instance-data.ec2.internal",
+]);
+
+const BLOCKED_HOSTNAME_SUFFIXES = [".localhost", ".internal", ".local"];
+
+export class WebhookUrlValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WebhookUrlValidationError";
+  }
+}
+
+export type HostLookup = (hostname: string) => Promise<string[]>;
+
+const defaultHostLookup: HostLookup = async (hostname) => {
+  const results = await dnsLookup(hostname, { all: true, verbatim: true });
+  return results.map((r) => r.address);
+};
+
+/**
+ * Returns true only for globally routable unicast addresses. Rejects loopback
+ * (127.0.0.0/8, ::1), RFC 1918 private ranges (10/8, 172.16/12, 192.168/16),
+ * link-local incl. cloud metadata (169.254.0.0/16, fe80::/10), CGNAT, unique
+ * local (fc00::/7), unspecified, multicast, broadcast, reserved, and IPv6
+ * transition ranges that can embed an internal IPv4 address.
+ */
+export function isPublicIpAddress(address: string): boolean {
+  if (!ipaddr.isValid(address)) return false;
+  // process() unwraps IPv4-mapped IPv6 (::ffff:127.0.0.1) to plain IPv4.
+  const parsed = ipaddr.process(address);
+  return parsed.range() === "unicast";
+}
+
+/**
+ * Validate a merchant webhook URL against SSRF. Throws
+ * WebhookUrlValidationError when the URL is unsafe.
+ *
+ * - Only http/https; no embedded credentials.
+ * - Rejects localhost, metadata hostnames and internal-only TLDs.
+ * - Rejects IP literals in private/loopback/link-local/reserved ranges
+ *   (WHATWG URL parsing normalises tricks like http://2130706433/ first).
+ * - Unless resolveDns is false, resolves the hostname and rejects it if ANY
+ *   resolved address is non-public.
+ */
+export async function validateWebhookUrl(
+  rawUrl: string,
+  options: { resolveDns?: boolean; lookup?: HostLookup } = {},
+): Promise<URL> {
+  const { resolveDns = true, lookup = defaultHostLookup } = options;
+
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new WebhookUrlValidationError("url must be a valid HTTP/HTTPS URL");
+  }
+
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new WebhookUrlValidationError("url must use http or https");
+  }
+  if (url.username || url.password) {
+    throw new WebhookUrlValidationError("url must not contain credentials");
+  }
+
+  // Strip IPv6 brackets and any trailing dot ("localhost." == "localhost").
+  const hostname = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  if (!hostname) {
+    throw new WebhookUrlValidationError("url must include a host");
+  }
+
+  if (
+    BLOCKED_HOSTNAMES.has(hostname) ||
+    BLOCKED_HOSTNAME_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
+  ) {
+    throw new WebhookUrlValidationError("url host is not allowed");
+  }
+
+  if (ipaddr.isValid(hostname)) {
+    if (!isPublicIpAddress(hostname)) {
+      throw new WebhookUrlValidationError("url must not point to a private or reserved IP address");
+    }
+    return url;
+  }
+
+  if (resolveDns) {
+    let addresses: string[];
+    try {
+      addresses = await lookup(hostname);
+    } catch {
+      throw new WebhookUrlValidationError("url host could not be resolved");
+    }
+    if (addresses.length === 0) {
+      throw new WebhookUrlValidationError("url host could not be resolved");
+    }
+    if (addresses.some((addr) => !isPublicIpAddress(addr))) {
+      throw new WebhookUrlValidationError("url host resolves to a private or reserved IP address");
+    }
+  }
+
+  return url;
+}
+
 /**
  * Calculate exponential backoff delay with jitter and max cap.
  * @param baseDelayMs - Base delay in milliseconds
@@ -185,6 +301,8 @@ async function deliverWithRetry(
     jitterFactor?: number;
     backoffMultiplier?: number;
     retryableStatusCodes?: number[];
+    /** Override DNS resolution used by the SSRF check (tests). */
+    lookup?: HostLookup;
     dlq?: {
       originalJobId?: string;
       queueName?: string;
@@ -208,6 +326,22 @@ async function deliverWithRetry(
   let lastError: string | null = null;
   let lastStatusCode: number | undefined;
   let totalDurationMs = 0;
+
+  // Re-validate at send time: the stored URL may predate validation, and DNS
+  // for a previously-public host may since have been pointed at an internal IP.
+  // A blocked URL is a permanent failure, so it is neither retried nor DLQ'd.
+  try {
+    await validateWebhookUrl(url, { lookup: options.lookup });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.warn(`[MerchantWebhookService] blocked webhook delivery to ${url}: ${message}`);
+    return {
+      status: "failed",
+      errorMessage: `Webhook URL rejected: ${message}`,
+      durationMs: 0,
+      attempts: 0,
+    };
+  }
 
   const finalizeFailure = async (
     errorMessage: string,
@@ -236,7 +370,7 @@ async function deliverWithRetry(
         attemptsMade,
       }),
     ).catch((err) => {
-      console.warn("[MerchantWebhookService] failed to persist webhook delivery to DLQ", err);
+      logger.warn({ err }, "[MerchantWebhookService] failed to persist webhook delivery to DLQ");
     });
 
     return {
@@ -267,6 +401,9 @@ async function deliverWithRetry(
           },
           body,
           signal: controller.signal,
+          // Never follow redirects: a public endpoint could otherwise bounce
+          // the request to an internal address. 3xx is reported as a failure.
+          redirect: "manual",
         });
       } finally {
         clearTimeout(timer);
@@ -300,7 +437,7 @@ async function deliverWithRetry(
           jitterFactor,
           backoffMultiplier,
         );
-        console.log(
+        logger.info(
           `[MerchantWebhookService] retrying in ${delayMs}ms for URL ${url} attempt=${attempt + 2}/${maxAttempts}`,
         );
         await sleep(delayMs);
@@ -333,7 +470,7 @@ async function deliverWithRetry(
           jitterFactor,
           backoffMultiplier,
         );
-        console.log(
+        logger.info(
           `[MerchantWebhookService] retrying in ${delayMs}ms for URL ${url} attempt=${attempt + 2}/${maxAttempts}: ${errorMessage}`,
         );
         await sleep(delayMs);
@@ -365,6 +502,7 @@ export interface MerchantWebhookServiceOptions {
   jitterFactor?: number;
   backoffMultiplier?: number;
   retryableStatusCodes?: number[];
+  lookup?: HostLookup;
 }
 
 export class MerchantWebhookService {
@@ -375,6 +513,7 @@ export class MerchantWebhookService {
   private readonly jitterFactor: number;
   private readonly backoffMultiplier: number;
   private readonly retryableStatusCodes: number[];
+  private readonly lookup?: HostLookup;
 
   constructor(options: MerchantWebhookServiceOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -384,6 +523,7 @@ export class MerchantWebhookService {
     this.jitterFactor = options.jitterFactor ?? DEFAULT_JITTER_FACTOR;
     this.backoffMultiplier = options.backoffMultiplier ?? DEFAULT_BACKOFF_MULTIPLIER;
     this.retryableStatusCodes = options.retryableStatusCodes ?? DEFAULT_RETRYABLE_STATUS_CODES;
+    this.lookup = options.lookup;
   }
 
   /**
@@ -421,6 +561,7 @@ export class MerchantWebhookService {
         jitterFactor: this.jitterFactor,
         backoffMultiplier: this.backoffMultiplier,
         retryableStatusCodes: this.retryableStatusCodes,
+        lookup: this.lookup,
         dlq: {
           originalJobId: webhook.id,
           queueName: "merchant-webhooks",
@@ -464,7 +605,7 @@ export class MerchantWebhookService {
   ): Promise<void> {
     const rateLimitResult = await checkWebhookRateLimit(userId);
     if (!rateLimitResult.allowed) {
-      console.warn(
+      logger.warn(
         `[MerchantWebhookService] Rate limit exceeded for merchant ${userId}. ` +
           `Retry after ${rateLimitResult.retryAfterSecs ?? 1}s. isAdaptive=${rateLimitResult.isAdaptive}`,
       );
@@ -488,6 +629,7 @@ export class MerchantWebhookService {
             jitterFactor: this.jitterFactor,
             backoffMultiplier: this.backoffMultiplier,
             retryableStatusCodes: this.retryableStatusCodes,
+        lookup: this.lookup,
             dlq: {
               originalJobId: webhook.id,
               queueName: "merchant-webhooks",
