@@ -101,12 +101,15 @@ export class TransactionService {
       }
 
       // Create withdrawal transaction
-      const transaction = await this.txModel.createTransaction({
+      const transaction = await this.txModel.create({
         userId: payload.userId,
         amount: payload.amount,
         currency,
-        type: "WITHDRAWAL",
+        type: "withdraw",
         status: TransactionStatus.Pending,
+        phoneNumber: payload.phoneNumber ?? payload.destinationAccount ?? "",
+        stellarAddress: payload.stellarAddress ?? payload.destinationAccount ?? "",
+        provider: payload.provider || "mtn",
         fee: fee.toNumber(),
         metadata: {
           provider: payload.provider || "mtn",
@@ -119,7 +122,11 @@ export class TransactionService {
           ...payload,
           currency,
         },
-      });
+      }, client);
+
+      if (!transaction?.id) {
+        throw new Error("Withdrawal transaction was not created");
+      }
 
       // Log to withdrawal ledger
       await client.query(

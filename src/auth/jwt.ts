@@ -108,6 +108,13 @@ export async function enforceRefreshRateLimit(userId: string): Promise<void> {
 }
 
 
+function getJwtClaimConfig(): { issuer: string; audience: string } {
+  return {
+    issuer: process.env.JWT_ISSUER ?? "proxypay",
+    audience: process.env.JWT_AUDIENCE ?? "proxypay",
+  };
+}
+
 export interface JWTImpersonationClaim {
   active: true;
   readOnly: true;
@@ -428,6 +435,7 @@ export function generateToken(
     signingKey = getActiveKey();
   }
 
+  const { issuer, audience } = getJwtClaimConfig();
   return jwt.sign({
     ...payload,
     ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
@@ -435,6 +443,8 @@ export function generateToken(
   }, signingKey.secret, {
     expiresIn: typeof expiresIn === 'string' ? expiresIn : expiresIn,
     keyid: signingKey.keyId,
+    issuer,
+    audience,
   } as jwt.SignOptions);
 }
 
@@ -576,7 +586,12 @@ export function verifyToken(token: string): JWTPayload {
   }
 
   try {
-    const decoded = jwt.verify(token, secret, { clockTolerance: 60 }) as JWTPayload;
+    const { issuer, audience } = getJwtClaimConfig();
+    const decoded = jwt.verify(token, secret, {
+      clockTolerance: 60,
+      issuer,
+      audience,
+    }) as JWTPayload;
     return decoded;
   } catch (error: unknown) {
     if (error instanceof jwt.TokenExpiredError) {
