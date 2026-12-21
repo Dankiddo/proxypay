@@ -86,13 +86,14 @@ import { requireAuth } from "../middleware/auth";
 import { requirePermission } from "../middleware/rbac";
 import { createError } from "../middleware/errorHandler";
 import { ERROR_CODES } from "../constants/errorCodes";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
 import { PaginationError } from "../utils/pagination";
 import {
   gateUpload,
   linkStoredKey,
   UploadGateResult,
 } from "../services/fileSecurityService";
-import { validateRequest } from "../middleware/validation";
 import { disputeResolveSchema } from "../validation/requestSchemas";
 
 const VALID_STATUSES: DisputeStatus[] = [
@@ -110,6 +111,72 @@ const VALID_PRIORITIES: DisputePriority[] = [
   "high",
   "critical",
 ];
+
+// ---------------------------------------------------------------------------
+// Request body schemas
+// ---------------------------------------------------------------------------
+
+const nonEmptyString = z
+  .string()
+  .max(10_000)
+  .refine((s) => s.trim().length > 0, "must be a non-empty string");
+const optionalShortString = z.string().max(255).optional();
+
+const OpenDisputeSchema = z.object({
+  reason: nonEmptyString,
+  reportedBy: optionalShortString,
+  priority: z.enum(VALID_PRIORITIES as [DisputePriority, ...DisputePriority[]]).optional(),
+  category: optionalShortString,
+  requesterEmail: z.string().email().max(320).optional(),
+});
+
+const ResolveDisputeSchema = z.object({
+  action: z.enum(["reverse", "uphold"]),
+  resolution: nonEmptyString,
+  adminId: optionalShortString,
+});
+
+const AddTimelineEventSchema = z.object({
+  eventType: nonEmptyString,
+  actor: nonEmptyString,
+  description: z.string().max(10_000).optional(),
+  oldStatus: optionalShortString,
+  newStatus: optionalShortString,
+  metadata: z.record(z.string(), z.unknown()).optional(),
+});
+
+const UpdateStatusSchema = z.object({
+  status: z.enum(VALID_STATUSES as [DisputeStatus, ...DisputeStatus[]]),
+  resolution: z.string().max(10_000).optional(),
+  assignedTo: optionalShortString,
+});
+
+const UpdateDisputeSchema = z.object({
+  priority: z.enum(VALID_PRIORITIES as [DisputePriority, ...DisputePriority[]]).optional(),
+  category: optionalShortString,
+  internalNotes: z.string().max(10_000).optional(),
+});
+
+const AssignDisputeSchema = z.object({ agentName: nonEmptyString });
+
+const AddNoteSchema = z.object({ author: nonEmptyString, note: nonEmptyString });
+
+// Multipart form fields (parsed by multer, so always strings / string arrays)
+const EvidenceUploadSchema = z.object({
+  description: z.string().max(10_000).optional(),
+});
+const MultipleEvidenceUploadSchema = z.object({
+  descriptions: z
+    .union([z.string().max(10_000), z.array(z.string().max(10_000)).max(100)])
+    .optional(),
+});
+
+const ReorderEvidenceSchema = z.object({
+  order: z
+    .array(z.object({ id: z.string().min(1), position: z.number().int().nonnegative() }))
+    .min(1)
+    .max(1000),
+});
 
 const disputeService = new DisputeService();
 const stateMachine = new DisputeStateMachine();
@@ -143,6 +210,7 @@ transactionDisputeRoutes.post(
   "/:id/dispute",
   requireAuth,
   requirePermission("dispute:create"),
+  validateRequest(OpenDisputeSchema),
   async (req: Request, res: Response) => {
     const { id } = req.params;
     const { reason, reportedBy, priority, category, requesterEmail } = req.body;
@@ -438,6 +506,7 @@ disputeRoutes.post(
   "/:disputeId/timeline",
   requireAuth,
   requirePermission("dispute:update"),
+  validateRequest(AddTimelineEventSchema),
   async (req: Request, res: Response) => {
     const { eventType, actor, description, oldStatus, newStatus, metadata } =
       req.body;
@@ -562,6 +631,7 @@ disputeRoutes.patch(
   "/:disputeId/status",
   requireAuth,
   requirePermission("dispute:update"),
+  validateRequest(UpdateStatusSchema),
   async (req: Request, res: Response) => {
     const { status, resolution, assignedTo } = req.body;
 
@@ -635,6 +705,7 @@ disputeRoutes.patch(
   "/:disputeId",
   requireAuth,
   requirePermission("dispute:update"),
+  validateRequest(UpdateDisputeSchema),
   async (req: Request, res: Response) => {
     const { priority, category, internalNotes } = req.body;
 
@@ -678,6 +749,7 @@ disputeRoutes.post(
   "/:disputeId/assign",
   requireAuth,
   requirePermission("dispute:assign"),
+  validateRequest(AssignDisputeSchema),
   async (req: Request, res: Response) => {
     const { agentName } = req.body;
 
@@ -803,6 +875,7 @@ disputeRoutes.post(
   "/:disputeId/notes",
   requireAuth,
   requirePermission("dispute:update"),
+  validateRequest(AddNoteSchema),
   async (req: Request, res: Response) => {
     const { author, note } = req.body;
 
@@ -853,6 +926,7 @@ disputeRoutes.post(
   requirePermission("dispute:update"),
   uploadSingle.single("file"),
   handleDisputeUploadError,
+  validateRequest(EvidenceUploadSchema),
   async (req: Request, res: Response) => {
     const { disputeId } = req.params;
     const { description } = req.body;
@@ -961,6 +1035,7 @@ disputeRoutes.post(
   requirePermission("dispute:update"),
   uploadMultiple.array("files", DISPUTE_EVIDENCE_UPLOAD_LIMITS.maxFiles),
   handleDisputeUploadError,
+  validateRequest(MultipleEvidenceUploadSchema),
   async (req: Request, res: Response) => {
     const { disputeId } = req.params;
     const { descriptions } = req.body;
@@ -1133,6 +1208,10 @@ export const EVIDENCE_CATEGORIES = [
 
 export type EvidenceCategory = (typeof EVIDENCE_CATEGORIES)[number];
 
+const UpdateEvidenceCategorySchema = z.object({
+  category: z.enum(EVIDENCE_CATEGORIES),
+});
+
 /**
  * PATCH /api/disputes/:disputeId/evidence/:evidenceId/category
  *
@@ -1143,6 +1222,7 @@ disputeRoutes.patch(
   "/:disputeId/evidence/:evidenceId/category",
   requireAuth,
   requirePermission("dispute:update"),
+  validateRequest(UpdateEvidenceCategorySchema),
   async (req: Request, res: Response) => {
     const { disputeId, evidenceId } = req.params;
     const { category } = req.body;
@@ -1194,6 +1274,7 @@ disputeRoutes.patch(
   "/:disputeId/evidence/reorder",
   requireAuth,
   requirePermission("dispute:update"),
+  validateRequest(ReorderEvidenceSchema),
   async (req: Request, res: Response) => {
     const { disputeId } = req.params;
     const { order } = req.body;

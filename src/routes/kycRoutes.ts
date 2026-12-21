@@ -18,6 +18,16 @@ import { KYC_DOCUMENT_UPLOAD_LIMITS } from "../config/uploadLimits";
 import { Request, Response } from "express";
 import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "../middleware/errorHandler";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+import { DocumentType } from "../services/kyc";
+
+// Multipart form fields for /documents/upload (validated after multer runs).
+const KycDocumentUploadSchema = z.object({
+  applicant_id: z.string().min(1).max(255),
+  document_type: z.enum(DocumentType).optional(),
+  document_side: z.enum(["front", "back"]).optional(),
+});
 
 const COMPLIANCE_OFFICER_ROLE = "compliance_officer";
 const REDACTED_FILE_URL = "[REDACTED]";
@@ -115,6 +125,7 @@ export const createKYCRoutes = (db: Pool): Router => {
     annotateDocumentVisibility,
     kycDocumentUpload.single("document"),
     handleKycUploadError,
+    validateRequest(KycDocumentUploadSchema),
     async (req: Request, res: Response) => {
       try {
         const userId = req.jwtUser?.userId;

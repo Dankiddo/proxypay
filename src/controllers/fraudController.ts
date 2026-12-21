@@ -2,6 +2,15 @@ import { Request, Response } from 'express';
 import { fraudLoggingService } from '../services/fraudLoggingService';
 import { FraudAlertModel } from '../models/fraudAlert';
 import logger from '../utils/logger';
+import { z } from 'zod';
+import { parseBody } from '../middleware/validation';
+
+const FraudFeedbackSchema = z.object({
+  alertId: z.string().min(1).max(255),
+  feedback: z.enum(['false_positive', 'confirmed_fraud']),
+  feedbackBy: z.string().min(1).max(255),
+  notes: z.string().max(5000).optional(),
+});
 
 const fraudAlertModel = new FraudAlertModel();
 
@@ -92,7 +101,9 @@ export const getFraudAlert = async (req: Request, res: Response): Promise<void> 
  */
 export const submitFeedback = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { alertId, feedback, feedbackBy, notes } = req.body;
+    const body = parseBody(FraudFeedbackSchema, req, res);
+    if (!body) return;
+    const { alertId, feedback, feedbackBy, notes } = body;
 
     if (!alertId || !feedback || !feedbackBy) {
       res.status(400).json({

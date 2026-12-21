@@ -5,6 +5,24 @@ import { WebhookService, WebhookEvent } from "../services/webhook";
 import { ingestRateLimiter } from "../middleware/ingestRateLimit";
 import { requireAuth, requireAdmin } from "../middleware/auth";
 import { logger } from "../utils/logger";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+
+const WebhookSettingsSchema = z.object({ compression: z.boolean() });
+
+/**
+ * Inbound flat webhook. Only the fields the handler acts on are validated;
+ * status is restricted to the values documented in GET /webhooks/schema so a
+ * caller cannot push a transaction into an arbitrary state.
+ */
+const InboundWebhookSchema = z.object({
+  event_id: z.string().max(255).optional(),
+  event_type: z.string().min(1).max(100),
+  transaction_id: z.string().min(1).max(255),
+  status: z.enum(["pending", "completed", "failed", "cancelled"]).optional(),
+});
+
+const TestWebhookSchema = z.record(z.string(), z.unknown());
 
 const router = Router();
 const transactionModel = new TransactionModel();
@@ -87,7 +105,7 @@ router.get("/settings", (req: Request, res: Response) => {
 });
 
 /** PATCH /webhooks/settings - toggle compression on/off. Body: { "compression": true | false } */
-router.patch("/settings", requireAuth, requireAdmin, (req: Request, res: Response) => {
+router.patch("/settings", requireAuth, requireAdmin, validateRequest(WebhookSettingsSchema), (req: Request, res: Response) => {
   const { compression } = req.body as { compression?: unknown };
   if (compression === undefined) {
     return res.status(400).json({ error: "Missing field: compression (boolean)" });
@@ -145,10 +163,16 @@ router.post("/", async (req: Request, res: Response) => {
     return res.status(401).json({ error: "Invalid signature" });
   }
   try {
-    const payload = req.body as FlatWebhookPayload;
-    if (!payload.transaction_id || !payload.event_type) {
-      return res.status(400).json({ error: "Missing required fields" });
+    // Validate only after the signature check: the HMAC covers the raw body,
+    // so it must be verified before anything is stripped or transformed.
+    const parsed = InboundWebhookSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Validation error",
+        details: parsed.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })),
+      });
     }
+    const payload = parsed.data;
     const transaction = await transactionModel.findById(payload.transaction_id);
     if (!transaction) {
       return res.status(404).json({ error: "Transaction not found", transaction_id: payload.transaction_id });
@@ -165,7 +189,7 @@ router.post("/", async (req: Request, res: Response) => {
   }
 });
 
-router.post("/test", requireAuth, requireAdmin, (req: Request, res: Response) => {
+router.post("/test", requireAuth, requireAdmin, validateRequest(TestWebhookSchema), (req: Request, res: Response) => {
   logger.debug("[webhook-test] Received test payload", { body: req.body });
   res.json({
     received: true,

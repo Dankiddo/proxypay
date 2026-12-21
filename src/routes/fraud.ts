@@ -5,6 +5,16 @@ import { requireAuth } from '../middleware/auth';
 import { parseRequestPagination } from '../middleware/pagination';
 import { PaginationError } from '../utils/pagination';
 import logger from '../utils/logger';
+import { z } from 'zod';
+import { validateRequest } from '../middleware/validation';
+
+const ReviewFraudAlertSchema = z.object({
+  status: z.enum(['flagged', 'reviewed', 'false_positive', 'confirmed']),
+  reviewNotes: z.string().max(5000).optional(),
+  isFalsePositive: z.boolean().optional(),
+  falsePositiveReason: z.string().max(2000).optional(),
+});
+const FalsePositiveSchema = z.object({ reason: z.string().trim().min(1).max(2000) });
 
 export const fraudRoutes = Router();
 const fraudAlertModel = new FraudAlertModel();
@@ -159,7 +169,7 @@ fraudRoutes.get('/transactions/:transactionId', requireAuth, async (req: Request
  * POST /api/fraud/alerts/:alertId/review
  * Review a fraud alert
  */
-fraudRoutes.post('/alerts/:alertId/review', requireAuth, requireFraudReviewer, async (req: Request, res: Response) => {
+fraudRoutes.post('/alerts/:alertId/review', requireAuth, requireFraudReviewer, validateRequest(ReviewFraudAlertSchema), async (req: Request, res: Response) => {
   try {
     const { alertId } = req.params;
     const { status, reviewNotes, isFalsePositive, falsePositiveReason } = req.body;
@@ -202,7 +212,7 @@ fraudRoutes.post('/alerts/:alertId/review', requireAuth, requireFraudReviewer, a
  * POST /api/fraud/alerts/:alertId/false-positive
  * Mark a fraud alert as a false positive
  */
-fraudRoutes.post('/alerts/:alertId/false-positive', requireAuth, requireFraudReviewer, async (req: Request, res: Response) => {
+fraudRoutes.post('/alerts/:alertId/false-positive', requireAuth, requireFraudReviewer, validateRequest(FalsePositiveSchema), async (req: Request, res: Response) => {
   try {
     const { alertId } = req.params;
     const { reason } = req.body;

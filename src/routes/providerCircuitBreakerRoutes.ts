@@ -11,6 +11,14 @@ import { logAuditEvent } from "../utils/log-audit-event";
 import logger from "../utils/logger";
 import { createError } from "../middleware/errorHandler";
 import { ERROR_CODES } from "../constants/errorCodes";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+
+const CircuitBreakerResetSchema = z.object({
+  provider: z.string().min(1).max(32).optional(),
+  operation: z.string().min(1).max(100).optional(),
+  reason: z.string().max(1000).optional(),
+});
 
 const router = Router();
 
@@ -140,7 +148,7 @@ export async function handleCircuitBreakerReset(
   }
 }
 
-router.post("/:provider/reset", handleCircuitBreakerReset);
-router.post("/reset", handleCircuitBreakerReset);
+router.post("/:provider/reset", validateRequest(CircuitBreakerResetSchema), handleCircuitBreakerReset);
+router.post("/reset", validateRequest(CircuitBreakerResetSchema), handleCircuitBreakerReset);
 
 export default router;

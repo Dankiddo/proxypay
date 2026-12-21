@@ -10,6 +10,12 @@
 import { Router, Request, Response } from "express";
 import { authenticateToken } from "../middleware/auth";
 import { requirePermission } from "../middleware/rbac";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+
+const DlqReplaySchema = z.object({
+  limit: z.coerce.number().int().positive().optional(),
+});
 import {
   listDeadLetters,
   getDeadLetterCount,
@@ -86,6 +92,7 @@ router.post(
   "/dlq/replay",
   authenticateToken,
   requirePermission("admin:system"),
+  validateRequest(DlqReplaySchema),
   async (req: Request, res: Response) => {
     try {
       const limit = Math.min(
