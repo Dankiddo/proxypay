@@ -33,3 +33,6 @@ ProxyPay is a service that bridges Mobile Money (like MTN, Vodafone, etc.) with
 
 <!-- handsoff-issue-1035 -->
 - #1035: Recovery endpoint rate limit window too generous
+
+<!-- handsoff-issue-1015 -->
+- #1015: Double-entry ledger entry posting without balance validation
