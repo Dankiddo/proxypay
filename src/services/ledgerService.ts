@@ -1,4 +1,5 @@
 import { Pool, PoolClient } from 'pg';
+import { createHash } from 'crypto';
 import { pool } from '../config/database';
 
 /**
@@ -20,6 +21,42 @@ export interface PostedEntry {
   account_code: string;
   debit: number;
   credit: number;
+}
+
+export interface SettlementPostingResult {
+  entries: PostedEntry[];
+  /** True when an earlier posting with the same key was replayed. */
+  replayed: boolean;
+}
+
+export class SettlementIdempotencyConflictError extends Error {
+  constructor(settlementId: string, idempotencyKey: string) {
+    super(
+      `Idempotency key "${idempotencyKey}" for settlement "${settlementId}" ` +
+        'was already used with a different settlement payload',
+    );
+    this.name = 'SettlementIdempotencyConflictError';
+  }
+}
+
+/** Stable JSON (sorted keys) so equivalent payloads hash identically. */
+export function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value) ?? 'null';
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringify).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries
+    .map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`)
+    .join(',')}}`;
+}
+
+export function settlementRequestHash(payload: unknown): string {
+  return createHash('sha256').update(stableStringify(payload)).digest('hex');
 }
 
 export interface ReversalResult {
@@ -219,6 +256,91 @@ export class LedgerService {
       debit: parseFloat(row.debit),
       credit: parseFloat(row.credit),
     }));
+  }
+
+  /**
+   * Post a settlement to the ledger idempotently (#1128).
+   *
+   * The (settlement_id, idempotency_key) pair is claimed in
+   * settlement_postings inside the same transaction as the ledger write,
+   * under an advisory lock, so a retried request can never credit the
+   * merchant twice: a replay with the same payload returns the originally
+   * posted entries, and a replay with a different payload is rejected.
+   */
+  async postSettlement(
+    settlementId: string,
+    idempotencyKey: string,
+    referenceNumber: string,
+    description: string,
+    entries: LedgerEntry[],
+    transactionId?: string,
+    postedBy?: string,
+  ): Promise<SettlementPostingResult> {
+    if (!settlementId?.trim()) throw new Error('settlementId is required');
+    if (!idempotencyKey?.trim()) {
+      throw new Error('idempotencyKey is required for settlement posting');
+    }
+    const requestHash = settlementRequestHash({
+      referenceNumber,
+      description,
+      entries,
+      transactionId: transactionId ?? null,
+    });
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+        `settlement-posting:${settlementId}:${idempotencyKey}`,
+      ]);
+
+      const existing = await client.query(
+        `SELECT request_hash, result FROM settlement_postings
+          WHERE settlement_id = $1 AND idempotency_key = $2`,
+        [settlementId, idempotencyKey],
+      );
+      if (existing.rowCount) {
+        const row = existing.rows[0];
+        if (row.request_hash !== requestHash) {
+          throw new SettlementIdempotencyConflictError(
+            settlementId,
+            idempotencyKey,
+          );
+        }
+        await client.query('COMMIT');
+        return {
+          entries: (row.result?.entries ?? []) as PostedEntry[],
+          replayed: true,
+        };
+      }
+
+      const posted = await this.postTransactionWithClient(
+        client,
+        referenceNumber,
+        description,
+        entries,
+        transactionId,
+        postedBy,
+      );
+      await client.query(
+        `INSERT INTO settlement_postings
+           (settlement_id, idempotency_key, request_hash, reference_number, result)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [
+          settlementId,
+          idempotencyKey,
+          requestHash,
+          referenceNumber,
+          JSON.stringify({ entries: posted }),
+        ],
+      );
+      await client.query('COMMIT');
+      return { entries: posted, replayed: false };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   /**

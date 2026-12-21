@@ -1,6 +1,7 @@
 import { pool } from "../config/database";
 import { layeredCache } from "./layeredCache";
 import Decimal from "decimal.js";
+import { criticalConfigBackupService } from "./criticalConfigBackupService";
 
 export interface FeeConfiguration {
   id: string;
@@ -215,6 +216,10 @@ export class FeeService {
 
     const config = result.rows[0];
     
+    await criticalConfigBackupService.backupConfigChange({
+      configType: 'fee_configuration', configId: config.id, action: 'CREATE',
+      previousValue: null, newValue: config, changedBy: createdBy,
+    });
     // Log audit entry
     await this.logAuditEntry(config.id, 'CREATE', null, config, createdBy);
     
@@ -293,6 +298,10 @@ export class FeeService {
     // Invalidate caches
     await this.invalidateCache(id);
     
+    await criticalConfigBackupService.backupConfigChange({
+      configType: 'fee_configuration', configId: id, action: 'UPDATE',
+      previousValue: oldConfig, newValue: newConfig, changedBy: updatedBy,
+    });
     // Log audit entry
     await this.logAuditEntry(id, 'UPDATE', oldConfig, newConfig, updatedBy, ipAddress, userAgent);
 
@@ -328,6 +337,10 @@ export class FeeService {
     // Invalidate cache
     await this.invalidateCache(id);
     
+    await criticalConfigBackupService.backupConfigChange({
+      configType: 'fee_configuration', configId: id, action: 'DELETE',
+      previousValue: oldConfig, newValue: null, changedBy: deletedBy,
+    });
     // Log audit entry
     await this.logAuditEntry(id, 'DELETE', oldConfig, null, deletedBy, ipAddress, userAgent);
 
@@ -384,6 +397,10 @@ export class FeeService {
       // Invalidate all caches
       await this.invalidateAllCaches();
       
+      await criticalConfigBackupService.backupConfigChange({
+        configType: 'fee_configuration', configId: id, action: 'ACTIVATE',
+        previousValue: null, newValue: config, changedBy: activatedBy,
+      });
       // Log audit entry
       await this.logAuditEntry(id, 'ACTIVATE', null, config, activatedBy, ipAddress, userAgent);
 
