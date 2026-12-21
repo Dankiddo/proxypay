@@ -57,6 +57,56 @@ export function computeRefreshTokenFamilyExpiresAt(nowSeconds: number = Math.flo
   return nowSeconds + lifetimeSeconds + REFRESH_TOKEN_FAMILY_GRACE_PERIOD_SECONDS;
 }
 
+// ---------------------------------------------------------------------------
+// Refresh token rate limiting (#1023)
+//
+// The refresh endpoint must be rate limited per user to prevent an attacker
+// from forging many refresh tokens and exhausting token storage / causing
+// token lookup delays.  Default: 5 refresh requests per minute per user.
+// ---------------------------------------------------------------------------
+const REFRESH_RATE_LIMIT_MAX = Math.max(1, Number(process.env.REFRESH_RATE_LIMIT_MAX ?? 5));
+const REFRESH_RATE_LIMIT_WINDOW_SECONDS = Math.max(1, Number(process.env.REFRESH_RATE_LIMIT_WINDOW_SECONDS ?? 60));
+const refreshRateLimitKey = (userId: string) => `ratelimit:refresh:${userId}`;
+
+/**
+ * Enforces a per-user rate limit on refresh token generation.
+ * Throws an Error with `code = "REFRESH_RATE_LIMITED"` when the limit is exceeded.
+ *
+ * Uses Redis when available (shared across instances); falls back to an
+ * in-memory sliding window when Redis is not connected.
+ */
+const refreshRateLimitMemory = new Map<string, number[]>();
+
+export async function enforceRefreshRateLimit(userId: string): Promise<void> {
+  if (redisClient.isOpen) {
+    const key = refreshRateLimitKey(userId);
+    const count = await redisClient.incr(key);
+    if (count === 1) {
+      await redisClient.expire(key, REFRESH_RATE_LIMIT_WINDOW_SECONDS);
+    }
+    if (count > REFRESH_RATE_LIMIT_MAX) {
+      const err = new Error("Too many refresh token requests. Please try again later.") as Error & { code?: string };
+      err.code = "REFRESH_RATE_LIMITED";
+      throw err;
+    }
+    return;
+  }
+
+  const now = Date.now();
+  const windowMs = REFRESH_RATE_LIMIT_WINDOW_SECONDS * 1000;
+  const entry = refreshRateLimitMemory.get(userId) ?? [];
+  const recent = entry.filter((ts) => now - ts < windowMs);
+  if (recent.length >= REFRESH_RATE_LIMIT_MAX) {
+    refreshRateLimitMemory.set(userId, recent);
+    const err = new Error("Too many refresh token requests. Please try again later.") as Error & { code?: string };
+    err.code = "REFRESH_RATE_LIMITED";
+    throw err;
+  }
+  recent.push(now);
+  refreshRateLimitMemory.set(userId, recent);
+}
+
+
 export interface JWTImpersonationClaim {
   active: true;
   readOnly: true;
@@ -305,6 +355,7 @@ export async function generateRefreshToken(
   parentTokenId?: string,
   session?: { sessionId: string; binding: string },
 ): Promise<string> {
+  await enforceRefreshRateLimit(userId);
   const tokenId = uuidv4();
   const famId = familyId || uuidv4();
   const payload: RefreshTokenPayload = {
