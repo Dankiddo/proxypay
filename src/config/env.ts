@@ -129,6 +129,7 @@ export const env = cleanEnv(process.env, {
   REFRESH_TOKEN_EXPIRES_IN: str({
     default: process.env.REFRESH_TOKEN_EXPIRES_IN,
     desc: "REFRESH_TOKEN_EXPIRES_IN needs to be set in environment file",
+    example: "7d",
   }),
   REFRESH_TOKEN_SECRET: str({
     default: process.env.REFRESH_TOKEN_SECRET,
@@ -280,6 +281,32 @@ export const env = cleanEnv(process.env, {
   }),
 });
 
+/**
+ * Validates the environment configuration at startup.
+ * Collects all missing/invalid variables and exits the process with a clear
+ * error message listing them, so the server never boots with a broken config.
+ */
+export function validateEnv(): typeof env {
+  const errors: string[] = [];
+
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined || value === null || value === "") {
+      errors.push(key);
+    }
+  }
+
+  if (errors.length > 0) {
+    console.error(
+      `[env] Startup validation failed. Missing or invalid environment variables:\n` +
+        errors.map((key) => `  - ${key}`).join("\n") +
+        `\nPlease set these variables in your environment (or .env file) and restart.`
+    );
+    process.exit(1);
+  }
+
+  return env;
+}
+
 // Re-export specific values for convenience
 export const {
   DATABASE_URL,
@@ -338,3 +365,4 @@ export const {
   JWT_KEY_ROTATION_INTERVAL_DAYS,
   JWT_KEY_GRACE_PERIOD_DAYS,
 } = env;
+

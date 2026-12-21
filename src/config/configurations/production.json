@@ -1,12 +1,112 @@
 {
   "env": "production",
   "database": {
-    "url": "${DATABASE_URL}"
+    "url": "${DATABASE_URL}",
+    "ssl": true,
+    "rejectUnauthorized": true,
+    "poolSize": 20,
+    "connectionTimeoutMs": 5000
   },
   "redis": {
-    "url": "${REDIS_URL}"
+    "url": "${REDIS_URL}",
+    "tls": true,
+    "rejectUnauthorized": true,
+    "maxRetriesPerRequest": 3
   },
   "logging": {
-    "enableSlowQueryLogging": false
+    "level": "warn",
+    "debug": false,
+    "enableSlowQueryLogging": false,
+    "enableRequestLogging": false,
+    "enableStackTrace": false
+  },
+  "security": {
+    "requireTls": true,
+    "forceHttps": true,
+    "hsts": {
+      "enabled": true,
+      "maxAgeSeconds": 31536000,
+      "includeSubDomains": true,
+      "preload": true
+    },
+    "cors": {
+      "enabled": true,
+      "allowedOrigins": "${CORS_ALLOWED_ORIGINS}",
+      "allowCredentials": false
+    },
+    "helmet": {
+      "enabled": true,
+      "contentSecurityPolicy": true,
+      "xFrameOptions": "deny",
+      "noSniff": true
+    },
+    "trustProxy": true,
+    "cookie": {
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "strict"
+    },
+    "jwt": {
+      "algorithm": "RS256",
+      "expiresInSeconds": 900,
+      "requireIssuer": true,
+      "requireAudience": true
+    },
+    "password": {
+      "minLength": 12,
+      "requireUppercase": true,
+      "requireLowercase": true,
+      "requireNumber": true,
+      "requireSymbol": true
+    }
+  },
+  "rateLimits": {
+    "enabled": true,
+    "global": {
+      "windowMs": 60000,
+      "max": 100
+    },
+    "auth": {
+      "windowMs": 900000,
+      "max": 5,
+      "blockDurationMs": 900000,
+      "skipSuccessfulRequests": false
+    },
+    "payment": {
+      "windowMs": 60000,
+      "max": 10,
+      "blockDurationMs": 300000,
+      "skipSuccessfulRequests": false
+    },
+    "sensitive": {
+      "windowMs": 60000,
+      "max": 5,
+      "blockDurationMs": 600000
+    }
+  },
+  "fees": {
+    "enabled": true,
+    "maxFeePercentage": 5,
+    "minFeeAmount": 0.01,
+    "requireExplicitFeeConfig": true
+  },
+  "featureFlags": {
+    "debugMode": false,
+    "verboseErrors": false,
+    "mockExternalServices": false,
+    "allowInsecureConnections": false,
+    "enableSwagger": false,
+    "enableGraphqlPlayground": false,
+    "enableTestEndpoints": false,
+    "enableDetailedErrorResponses": false,
+    "enableRateLimitBypass": false,
+    "enableAdminBypass": false
+  },
+  "server": {
+    "port": "${PORT}",
+    "host": "0.0.0.0",
+    "requestTimeoutMs": 15000,
+    "bodyLimit": "1mb",
+    "gracefulShutdownTimeoutMs": 10000
   }
 }

@@ -426,3 +426,236 @@ export function getSecretAccessor(): SecretAccessor {
 export async function getSecret(name: string): Promise<string> {
   return getSecretAccessor().getSecret(name);
 }
+
+/**
+ * Database credentials resolved at runtime from a managed secret store.
+ * Plaintext values must never be logged, serialized, or persisted.
+ */
+export interface ManagedDatabaseCredentials {
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  /** Transient password; only present when not using IAM auth. */
+  password?: string;
+  /** Optional SSL mode hint for the driver. */
+  sslMode?: string;
+}
+
+/**
+ * Provider-agnostic secret manager. Implementations wrap a concrete backend
+ * (AWS Secrets Manager, GCP Secret Manager, Vault, ...) and must never log
+ * secret material.
+ */
+export interface SecretManagerProvider {
+  /** Provider name, e.g. "aws-secrets-manager", "gcp-secret-manager", "vault". */
+  readonly name: string;
+  /** Retrieve a secret value (string or JSON) from the managed store. */
+  getSecret(keyId: string, version?: string): Promise<string>;
+}
+
+export interface DatabaseSecretManagerOptions {
+  provider: SecretManagerProvider;
+  /** Key/ARN/path of the database credentials secret. */
+  databaseSecretKeyId: string;
+  /** Optional version pin for the database credentials secret. */
+  databaseSecretVersion?: string;
+  /** Cache TTL in milliseconds (default 5 minutes). */
+  cacheTtlMs?: number;
+  /** Clock injection for testing. */
+  now?: () => number;
+  /** Optional IAM auth token generator (e.g. AWS RDS IAM auth). */
+  iamAuthTokenGenerator?: IamAuthTokenGenerator;
+}
+
+/**
+ * Generates a short-lived IAM authentication token for a database connection,
+ * avoiding long-lived passwords entirely.
+ */
+export interface IamAuthTokenGenerator {
+  /** Provider name, e.g. "aws-rds-iam". */
+  readonly name: string;
+  generateToken(params: { host: string; port: number; username: string }): Promise<string>;
+}
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * Runtime secret manager with TTL caching and error handling. Credentials are
+ * fetched from the configured provider on demand and cached in memory only.
+ * Errors are sanitized so secret material is never included in messages.
+ */
+export class DatabaseSecretManager {
+  private readonly provider: SecretManagerProvider;
+  private readonly databaseSecretKeyId: string;
+  private readonly databaseSecretVersion?: string;
+  private readonly cacheTtlMs: number;
+  private readonly now: () => number;
+  private readonly iamAuthTokenGenerator?: IamAuthTokenGenerator;
+  private readonly cache = new Map<string, CacheEntry<unknown>>();
+  private readonly inFlight = new Map<string, Promise<unknown>>();
+
+  constructor(options: DatabaseSecretManagerOptions) {
+    if (!options.provider) {
+      throw new Error('DatabaseSecretManager requires a provider');
+    }
+    if (!options.databaseSecretKeyId) {
+      throw new Error('DatabaseSecretManager requires a databaseSecretKeyId');
+    }
+    this.provider = options.provider;
+    this.databaseSecretKeyId = options.databaseSecretKeyId;
+    this.databaseSecretVersion = options.databaseSecretVersion;
+    this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+    this.now = options.now ?? (() => Date.now());
+    this.iamAuthTokenGenerator = options.iamAuthTokenGenerator;
+  }
+
+  /** Whether IAM-based authentication is configured for the database. */
+  get supportsIamAuth(): boolean {
+    return this.iamAuthTokenGenerator !== undefined;
+  }
+
+  /**
+   * Fetch a raw secret from the provider with caching and de-duplicated
+   * concurrent requests. Errors never include the secret value.
+   */
+  async getSecret(keyId: string, version?: string): Promise<string> {
+    const cacheKey = `${keyId}@${version ?? 'latest'}`;
+    const cached = this.cache.get(cacheKey) as CacheEntry<string> | undefined;
+    if (cached && cached.expiresAt > this.now()) {
+      return cached.value;
+    }
+
+    const pending = this.inFlight.get(cacheKey) as Promise<string> | undefined;
+    if (pending) {
+      return pending;
+    }
+
+    const request = (async () => {
+      try {
+        const value = await this.provider.getSecret(keyId, version);
+        if (typeof value !== 'string' || value.length === 0) {
+          throw new Error('Secret store returned an empty value');
+        }
+        this.cache.set(cacheKey, { value, expiresAt: this.now() + this.cacheTtlMs });
+        return value;
+      } catch (err) {
+        // Sanitize: never propagate provider messages that may contain secrets.
+        const reason = err instanceof Error ? err.name : 'UnknownError';
+        throw new Error(
+          `Failed to retrieve secret from provider "${this.provider.name}" (${reason})`,
+        );
+      } finally {
+        this.inFlight.delete(cacheKey);
+      }
+    })();
+
+    this.inFlight.set(cacheKey, request);
+    return request;
+  }
+
+  /**
+   * Resolve database credentials from the managed secret store. When IAM auth
+   * is configured, the password is replaced by a short-lived auth token.
+   */
+  async getDatabaseCredentials(): Promise<ManagedDatabaseCredentials> {
+    const raw = await this.getSecret(this.databaseSecretKeyId, this.databaseSecretVersion);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error('Database credentials secret is not valid JSON');
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('Database credentials secret has an unexpected shape');
+    }
+    const record = parsed as Record<string, unknown>;
+    const host = record.host;
+    const port = record.port;
+    const database = record.database;
+    const username = record.username;
+    if (
+      typeof host !== 'string' ||
+      typeof database !== 'string' ||
+      typeof username !== 'string' ||
+      (typeof port !== 'number' && typeof port !== 'string')
+    ) {
+      throw new Error('Database credentials secret is missing required fields');
+    }
+    const numericPort = typeof port === 'number' ? port : Number(port);
+    if (!Number.isFinite(numericPort)) {
+      throw new Error('Database credentials secret has an invalid port');
+    }
+
+    const credentials: ManagedDatabaseCredentials = {
+      host,
+      port: numericPort,
+      database,
+      username,
+      sslMode: typeof record.sslMode === 'string' ? record.sslMode : undefined,
+    };
+
+    if (this.iamAuthTokenGenerator) {
+      credentials.password = await this.generateIamAuthToken({ host, port: numericPort, username });
+    } else if (typeof record.password === 'string' && record.password.length > 0) {
+      credentials.password = record.password;
+    } else {
+      throw new Error('Database credentials secret is missing a password and IAM auth is not configured');
+    }
+
+    return credentials;
+  }
+
+  /**
+   * Generate a short-lived IAM auth token for the given connection parameters.
+   * Throws if IAM auth is not configured.
+   */
+  async generateIamAuthToken(params: {
+    host: string;
+    port: number;
+    username: string;
+  }): Promise<string> {
+    if (!this.iamAuthTokenGenerator) {
+      throw new Error('IAM authentication is not configured');
+    }
+    try {
+      const token = await this.iamAuthTokenGenerator.generateToken(params);
+      if (typeof token !== 'string' || token.length === 0) {
+        throw new Error('IAM auth token generator returned an empty token');
+      }
+      return token;
+    } catch (err) {
+      const reason = err instanceof Error ? err.name : 'UnknownError';
+      throw new Error(`Failed to generate IAM auth token (${reason})`);
+    }
+  }
+
+  /** Clear all cached secrets (e.g. after rotation). */
+  clearCache(): void {
+    this.cache.clear();
+  }
+}
+
+/**
+ * In-memory provider for tests and local development. Never use in production.
+ */
+export function createInMemorySecretProvider(
+  secrets: Record<string, string>,
+  name = 'in-memory',
+): SecretManagerProvider {
+  return {
+    name,
+    async getSecret(keyId: string): Promise<string> {
+      const value = secrets[keyId];
+      if (value === undefined) {
+        throw new Error('Secret not found');
+      }
+      return value;
+    },
+  };
+}

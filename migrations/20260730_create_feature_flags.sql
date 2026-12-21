@@ -162,3 +162,47 @@ CREATE TRIGGER trg_ff_user_overrides_updated_at
 CREATE TRIGGER trg_ff_org_overrides_updated_at
   BEFORE UPDATE ON feature_flag_org_overrides
   FOR EACH ROW EXECUTE FUNCTION update_feature_flag_updated_at();
+
+-- ─────────────────────────────────────────────
+-- Region targeting + kill switch support
+-- ─────────────────────────────────────────────
+ALTER TABLE feature_flags
+  ADD COLUMN IF NOT EXISTS regions TEXT[] NOT NULL DEFAULT '{}';
+
+ALTER TABLE feature_flags
+  ADD COLUMN IF NOT EXISTS kill_switch BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE feature_flags
+  ADD COLUMN IF NOT EXISTS kill_switch_reason TEXT;
+
+ALTER TABLE feature_flags
+  ADD COLUMN IF NOT EXISTS kill_switch_activated_at TIMESTAMP WITH TIME ZONE;
+
+-- Ensure config JSONB always contains a regions array for complex strategies
+UPDATE feature_flags
+  SET config = jsonb_set(config, '{regions}', '[]'::jsonb, TRUE)
+  WHERE NOT (config ? 'regions');
+
+-- Composite index for fast environment + enabled lookups
+CREATE INDEX IF NOT EXISTS idx_feature_flags_environment_enabled
+  ON feature_flags (environment, enabled);
+
+-- GIN index for region array containment queries
+CREATE INDEX IF NOT EXISTS idx_feature_flags_regions
+  ON feature_flags USING GIN (regions);
+
+-- Fast lookup of active kill switches
+CREATE INDEX IF NOT EXISTS idx_feature_flags_kill_switch
+  ON feature_flags (kill_switch)
+  WHERE kill_switch = TRUE;
+
+-- ─────────────────────────────────────────────
+-- Down migration (idempotent)
+-- ─────────────────────────────────────────────
+-- DROP INDEX IF EXISTS idx_feature_flags_kill_switch;
+-- DROP INDEX IF EXISTS idx_feature_flags_regions;
+-- DROP INDEX IF EXISTS idx_feature_flags_environment_enabled;
+-- ALTER TABLE feature_flags DROP COLUMN IF EXISTS kill_switch_activated_at;
+-- ALTER TABLE feature_flags DROP COLUMN IF EXISTS kill_switch_reason;
+-- ALTER TABLE feature_flags DROP COLUMN IF EXISTS kill_switch;
+-- ALTER TABLE feature_flags DROP COLUMN IF EXISTS regions;
