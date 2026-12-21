@@ -1,7 +1,7 @@
 import { Pool, PoolClient } from "pg";
 import { pool } from "../config/database";
 import { encrypt, decrypt, deterministicLookupValues } from "../utils/encryption";
-import { flushUserSessions } from "../config/redis";
+import { flushUserSessions, redisClient } from "../config/redis";
 import { UserModel } from "../models/users";
 import { isValidMerchantMCC, requireValidMerchantMCC } from "../utils/merchantMcc";
 import logger from "../utils/logger";
@@ -442,6 +442,69 @@ export async function getUserPermissions(userId: string): Promise<string[]> {
 
   const result = await pool.query(query, [userId]);
   return result.rows.map((row) => row.permission_name);
+}
+
+/**
+ * Password changes are limited per user so an attacker holding a session
+ * cannot spam change requests (and the security-alert emails they trigger).
+ */
+export const PASSWORD_CHANGE_LIMIT_WINDOW_MS = 60 * 60 * 1000; // 1 change per hour
+
+const passwordChangeKey = (userId: string) => `pwchange:ratelimit:${userId}`;
+
+// In-process fallback used only when Redis is unreachable.
+const passwordChangeFallback = new Map<string, number>();
+
+export interface PasswordChangeRateLimitResult {
+  allowed: boolean;
+  /** Seconds until another change is allowed (0 when allowed). */
+  retryAfterSeconds: number;
+}
+
+/**
+ * Atomically claims the user's password-change slot for the current window.
+ * The first call in a window returns `allowed: true`; every further call
+ * until the window expires returns `allowed: false` with a retry hint.
+ * Call this before applying a password change.
+ */
+export async function consumePasswordChangeSlot(
+  userId: string,
+  now: number = Date.now(),
+): Promise<PasswordChangeRateLimitResult> {
+  const windowMs = PASSWORD_CHANGE_LIMIT_WINDOW_MS;
+  const key = passwordChangeKey(userId);
+
+  try {
+    // SET NX only succeeds when no change happened within the window.
+    const claimed = await redisClient.set(key, String(now), {
+      NX: true,
+      PX: windowMs,
+    });
+    if (claimed) return { allowed: true, retryAfterSeconds: 0 };
+
+    const ttlMs = await redisClient.pTTL(key);
+    const remainingMs = ttlMs > 0 ? ttlMs : windowMs;
+    return { allowed: false, retryAfterSeconds: Math.ceil(remainingMs / 1000) };
+  } catch (error) {
+    logger.warn(
+      { err: error, userId },
+      "Password change rate limit: Redis unavailable, using in-memory fallback",
+    );
+    const last = passwordChangeFallback.get(userId);
+    if (last !== undefined && now - last < windowMs) {
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.ceil((last + windowMs - now) / 1000),
+      };
+    }
+    passwordChangeFallback.set(userId, now);
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+}
+
+/** Test helper: clears the in-memory fallback state. */
+export function resetPasswordChangeRateLimitFallback(): void {
+  passwordChangeFallback.clear();
 }
 
 export async function invalidateUserOnPasswordChange(userId: string): Promise<void> {
