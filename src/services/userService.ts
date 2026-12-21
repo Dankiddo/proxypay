@@ -11,6 +11,7 @@ export interface User {
   kyc_level: string;
   role_id?: string;
   role_name?: string;
+  email?: string | null;
   display_name?: string | null;
   mcc?: string | null;
   two_factor_secret?: string | null;
@@ -45,6 +46,7 @@ export async function getUserByPhoneNumber(
     SELECT 
       u.id,
       u.phone_number,
+      u.email,
       u.kyc_level,
       u.role_id,
       u.display_name,
@@ -68,6 +70,7 @@ export async function getUserByPhoneNumber(
   return {
     ...row,
     phone_number: decrypt(row.phone_number) as string,
+    email: decrypt(row.email),
     two_factor_secret: decrypt(row.two_factor_secret),
   };
 }

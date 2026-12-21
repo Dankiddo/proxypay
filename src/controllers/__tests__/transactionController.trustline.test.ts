@@ -74,6 +74,7 @@ jest.mock("../../services/twoFactorWithdrawalService", () => ({
   twoFactorWithdrawalService: {
     requires2FAForWithdrawal: jest.fn().mockResolvedValue(false),
     verifyWithdrawal2FA: jest.fn().mockResolvedValue({ success: true }),
+    verifyHighRiskOperation2FA: jest.fn().mockResolvedValue({ success: true }),
   },
 }));
 
@@ -128,6 +129,7 @@ import {
   TrustlineError,
 } from "../../stellar/trustlines";
 import { getConfiguredPaymentAsset } from "../../services/stellar/assetService";
+import { twoFactorWithdrawalService } from "../../services/twoFactorWithdrawalService";
 import { ERROR_CODES } from "../../constants/errorCodes";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -145,9 +147,12 @@ function makeReq(overrides: Partial<Request["body"]> = {}): Partial<Request> {
       provider: "mtn",
       stellarAddress: VALID_STELLAR_ADDRESS,
       userId: "user-1",
+      twoFactorToken: "123456",
       ...overrides,
     },
+    user: { id: "user-1" },
     headers: {},
+    get: jest.fn().mockReturnValue(undefined),
     header: jest.fn().mockReturnValue(undefined),
     query: {},
   } as unknown as Partial<Request>;
@@ -217,6 +222,40 @@ describe("withdrawHandler — trustline check", () => {
     expect(json).toHaveBeenCalledWith(
       expect.objectContaining({ error: expect.stringContaining("trustline") }),
     );
+  });
+
+  it("rejects withdrawals without a 2FA token or backup code", async () => {
+    const req = makeReq({ twoFactorToken: undefined });
+    const { res, status, json } = makeRes();
+
+    await withdrawHandler(req as Request, res as Response);
+
+    expect(status).toHaveBeenCalledWith(401);
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({ code: "TWO_FACTOR_REQUIRED" }),
+    );
+    expect(
+      twoFactorWithdrawalService.verifyHighRiskOperation2FA,
+    ).not.toHaveBeenCalled();
+    expect(mockCheckTrustline).not.toHaveBeenCalled();
+  });
+
+  it("rejects a withdrawal for an account other than the authenticated user", async () => {
+    const req = makeReq({ userId: "another-user" });
+    const { res, status, json } = makeRes();
+
+    await withdrawHandler(req as Request, res as Response);
+
+    expect(status).toHaveBeenCalledWith(403);
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        error: "Withdrawals must be made for the authenticated account",
+      }),
+    );
+    expect(
+      twoFactorWithdrawalService.verifyHighRiskOperation2FA,
+    ).not.toHaveBeenCalled();
+    expect(mockCheckTrustline).not.toHaveBeenCalled();
   });
 
   it("calls checkDestinationTrustline with the stellarAddress from the request", async () => {

@@ -5,7 +5,11 @@ import {
   is2FAEnabled,
   type BackupCode,
 } from "../auth/2fa";
-import { twoFactorRateLimiter } from "../services/twoFactorRateLimiter";
+import {
+  twoFactorRateLimiter,
+  TWO_FACTOR_LOCKOUT_DURATION_MINUTES,
+  TWO_FACTOR_MAX_ATTEMPTS,
+} from "../services/twoFactorRateLimiter";
 // import { getUserById } from "../services/userService";
 
 /**
@@ -89,13 +93,13 @@ export function requireTwoFactor(
 
         // 4. Verification failed - increment count
         const newCount = await twoFactorRateLimiter.incrementFailures(user.id);
-        const triesLeft = Math.max(0, 3 - newCount);
+        const triesLeft = Math.max(0, TWO_FACTOR_MAX_ATTEMPTS - newCount);
         
         return res.status(403).json({
           error: "Invalid 2FA",
           message: triesLeft > 0 
             ? `Invalid 2FA token or backup code. ${triesLeft} attempts remaining.`
-            : "Too many failed attempts. 2FA is now locked for 15 minutes.",
+            : `Too many failed attempts. 2FA is now locked for ${TWO_FACTOR_LOCKOUT_DURATION_MINUTES} minutes.`,
           triesRemaining: triesLeft,
         });
       }

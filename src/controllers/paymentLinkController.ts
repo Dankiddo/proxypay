@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import crypto from "crypto";
 import { PaymentLinkModel } from "../models/paymentLink";
 import { TransactionModel, TransactionStatus } from "../models/transaction";
+import { twoFactorWithdrawalService } from "../services/twoFactorWithdrawalService";
 
 const paymentLinkModel = new PaymentLinkModel();
 const transactionModel = new TransactionModel();
@@ -49,9 +50,36 @@ export async function createPaymentLinkHandler(
     }
 
     // Get active merchant ID from the authenticated session
-    const merchantId = (req as any).user?.id || req.body.merchantId;
+    const merchantId = (req as any).user?.id;
     if (!merchantId) {
       return res.status(401).json({ error: "Merchant ID not authenticated" });
+    }
+
+    const twoFactorToken =
+      typeof req.body.twoFactorToken === "string"
+        ? req.body.twoFactorToken
+        : req.get("x-2fa-token");
+    const backupCode =
+      typeof req.body.backupCode === "string" ? req.body.backupCode : undefined;
+
+    if (!twoFactorToken && !backupCode) {
+      return res.status(401).json({
+        code: "TWO_FACTOR_REQUIRED",
+        error: "Provide a TOTP token or backup code to create a payment link",
+      });
+    }
+
+    const verificationResult =
+      await twoFactorWithdrawalService.verifyHighRiskOperation2FA({
+        userId: merchantId,
+        token: twoFactorToken,
+        backupCode,
+      });
+    if (!verificationResult.success) {
+      return res.status(401).json({
+        code: "TWO_FACTOR_INVALID",
+        error: verificationResult.error || "Invalid 2FA token or backup code",
+      });
     }
 
     // Generate unique random token

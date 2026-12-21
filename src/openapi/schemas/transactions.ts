@@ -25,6 +25,14 @@ export const TransactionRequestSchema = registry.register(
         }),
       userId: z.string().openapi({ example: 'a1b2c3d4-e5f6-7890-abcd-ef1234567890' }),
       notes: z.string().max(256).optional().openapi({ example: 'School fees payment' }),
+      twoFactorToken: z
+        .string()
+        .optional()
+        .openapi({ description: 'Required for withdrawals; TOTP code from an authenticator app' }),
+      backupCode: z
+        .string()
+        .optional()
+        .openapi({ description: 'Alternative to twoFactorToken for withdrawals' }),
     })
     .openapi('TransactionRequest'),
 );

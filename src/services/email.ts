@@ -172,6 +172,25 @@ export class EmailService {
     }
   }
 
+  async sendNewDeviceLoginAlert(email: string): Promise<void> {
+    if (process.env.NODE_ENV === "test") {
+      console.log("Skipping email send in test environment");
+      return;
+    }
+
+    try {
+      await sgMail.send({
+        from: process.env.EMAIL_FROM || '"Mobile Money" <no-reply@mobilemoney.com>',
+        to: email,
+        subject: "New device login to your account",
+        text: "Your account was accessed from a new device. If this wasn't you, change your password.",
+        html: "<p>Your account was accessed from a new device. If this wasn't you, change your password.</p>",
+      });
+    } catch (error) {
+      console.error("[Email] New-device login alert delivery failed:", error);
+    }
+  }
+
   async sendTransactionFailure(
     email: string,
     transaction: Transaction,

@@ -17,6 +17,7 @@ process.env.STELLAR_RECEIVING_ACCOUNT = randomKeypair.publicKey();
 // Require index dynamically so env keys are available at load time
 const app = require("../index").default;
 import { pool } from "../config/database";
+import { twoFactorWithdrawalService } from "../services/twoFactorWithdrawalService";
 
 // Mock database pool
 jest.mock("../config/database", () => {
@@ -93,6 +94,12 @@ jest.mock("../services/mobilemoney/mobileMoneyService", () => ({
     sendPayout: jest.fn<any>(),
     getTransactionStatus: jest.fn<any>(),
   })),
+}));
+
+jest.mock("../services/twoFactorWithdrawalService", () => ({
+  twoFactorWithdrawalService: {
+    verifyHighRiskOperation2FA: jest.fn<any>().mockResolvedValue({ success: true }),
+  },
 }));
 
 // Mock Redis & PubSub to prevent connections during tests
@@ -185,12 +192,42 @@ describe("PaymentLinkGenerator", () => {
         stellarAddress:
           "GABCDEF234567ABCDEF234567ABCDEF234567ABCDEF234567ABCDEF2", // 56 chars
         isOneTime: true,
+        twoFactorToken: "123456",
       });
 
       expect(response.status).toBe(201);
       expect(response.body.paymentLink).toBeDefined();
       expect(response.body.paymentUrl).toContain("/pay/");
       expect(response.body.paymentLink.amount).toBe("15000");
+    });
+
+    it("should require 2FA before creating a payment link", async () => {
+      const response = await request(app).post("/api/payment-links").send({
+        amount: 15000,
+        stellarAddress:
+          "GABCDEF234567ABCDEF234567ABCDEF234567ABCDEF234567ABCDEF2",
+      });
+
+      expect(response.status).toBe(401);
+      expect(response.body.code).toBe("TWO_FACTOR_REQUIRED");
+      expect(mockedPool.query).not.toHaveBeenCalled();
+    });
+
+    it("should reject an invalid 2FA token before creating a payment link", async () => {
+      jest
+        .mocked(twoFactorWithdrawalService.verifyHighRiskOperation2FA)
+        .mockResolvedValueOnce({ success: false, error: "Invalid token" });
+
+      const response = await request(app).post("/api/payment-links").send({
+        amount: 15000,
+        stellarAddress:
+          "GABCDEF234567ABCDEF234567ABCDEF234567ABCDEF234567ABCDEF2",
+        twoFactorToken: "000000",
+      });
+
+      expect(response.status).toBe(401);
+      expect(response.body.code).toBe("TWO_FACTOR_INVALID");
+      expect(mockedPool.query).not.toHaveBeenCalled();
     });
 
     it("should return 400 when amount is invalid", async () => {

@@ -2,12 +2,42 @@ import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 import { TwoFactorWithdrawalService } from '../twoFactorWithdrawalService';
 import { UserModel } from '../../models/users';
 import { is2FAEnabled, verifyTOTPToken } from '../../auth/2fa';
+import { pool } from '../../config/database';
+import bcrypt from 'bcrypt';
+import { twoFactorRateLimiter } from '../twoFactorRateLimiter';
 
 // Mock dependencies
 jest.mock('../../models/users');
 jest.mock('../../auth/2fa');
-jest.mock('../../config/database');
-jest.mock('../../utils/logger');
+jest.mock('../twoFactorRateLimiter', () => ({
+  twoFactorRateLimiter: {
+    isLocked: jest.fn().mockResolvedValue(false),
+    incrementFailures: jest.fn().mockResolvedValue(1),
+    resetFailures: jest.fn().mockResolvedValue(undefined),
+    getLockoutTimeRemaining: jest.fn().mockResolvedValue(3600),
+  },
+  TWO_FACTOR_MAX_ATTEMPTS: 5,
+  TWO_FACTOR_LOCKOUT_DURATION_MINUTES: 60,
+}));
+jest.mock('../../config/database', () => ({
+  pool: {
+    connect: jest.fn(),
+  },
+}));
+jest.mock('bcrypt', () => ({
+  __esModule: true,
+  default: {
+    compare: jest.fn(),
+  },
+}));
+jest.mock('../../utils/logger', () => ({
+  __esModule: true,
+  default: {
+    info: jest.fn(),
+    warn: jest.fn(),
+    error: jest.fn(),
+  },
+}));
 
 describe('TwoFactorWithdrawalService', () => {
   let service: TwoFactorWithdrawalService;
@@ -28,6 +58,10 @@ describe('TwoFactorWithdrawalService', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    jest.mocked(twoFactorRateLimiter.isLocked).mockResolvedValue(false);
+    jest.mocked(twoFactorRateLimiter.incrementFailures).mockResolvedValue(1);
+    jest.mocked(twoFactorRateLimiter.resetFailures).mockResolvedValue(undefined);
+    jest.mocked(twoFactorRateLimiter.getLockoutTimeRemaining).mockResolvedValue(3600);
     mockUserModel = new UserModel() as jest.Mocked<UserModel>;
     service = new TwoFactorWithdrawalService();
     (service as any).userModel = mockUserModel;
@@ -43,12 +77,12 @@ describe('TwoFactorWithdrawalService', () => {
       expect(mockUserModel.findById).toHaveBeenCalledWith('user-123');
     });
 
-    it('should return false when user has mandatory 2FA withdrawals disabled', async () => {
+    it('should still require 2FA when the withdrawal preference is disabled', async () => {
       mockUserModel.findById.mockResolvedValue(mockUserWithoutMandatory);
 
       const result = await service.requires2FAForWithdrawal('user-123');
 
-      expect(result).toBe(false);
+      expect(result).toBe(true);
     });
 
     it('should throw error when user not found', async () => {
@@ -91,7 +125,7 @@ describe('TwoFactorWithdrawalService', () => {
       expect(result.error).toBe('2FA not enabled for user');
     });
 
-    it('should return error when mandatory 2FA withdrawals not enabled', async () => {
+    it('should verify 2FA even when mandatory withdrawal preference is disabled', async () => {
       mockUserModel.findById.mockResolvedValue(mockUserWithoutMandatory);
 
       const result = await service.verifyWithdrawal2FA({
@@ -99,8 +133,9 @@ describe('TwoFactorWithdrawalService', () => {
         token: '123456'
       });
 
-      expect(result.success).toBe(false);
-      expect(result.error).toBe('User has not opted into mandatory 2FA withdrawals');
+      expect(result.success).toBe(true);
+      expect(result.method).toBe('totp');
+      expect(twoFactorRateLimiter.resetFailures).toHaveBeenCalledWith('user-123');
     });
 
     it('should successfully verify with TOTP token', async () => {
@@ -120,26 +155,19 @@ describe('TwoFactorWithdrawalService', () => {
       (verifyTOTPToken as jest.Mock).mockReturnValue(false);
 
       // Mock backup code verification
-      const mockPool = {
-        connect: jest.fn().mockResolvedValue({
-          query: jest.fn().mockResolvedValue({
+      const mockClient = {
+        query: jest.fn()
+          .mockResolvedValueOnce({
             rows: [{
               id: 'backup-123',
               code_hash: '$2b$10$hashedcode'
             }]
-          }),
-          release: jest.fn()
-        })
+          })
+          .mockResolvedValueOnce({ rows: [] }),
+        release: jest.fn(),
       };
-
-      jest.doMock('../../config/database', () => ({
-        pool: mockPool
-      }));
-
-      // Mock bcrypt compare
-      jest.doMock('bcrypt', () => ({
-        compare: jest.fn().mockResolvedValue(true)
-      }));
+      (pool.connect as jest.Mock).mockResolvedValue(mockClient);
+      (bcrypt.compare as jest.Mock).mockResolvedValue(true);
 
       const result = await service.verifyWithdrawal2FA({
         userId: 'user-123',
@@ -158,7 +186,37 @@ describe('TwoFactorWithdrawalService', () => {
       });
 
       expect(result.success).toBe(false);
-      expect(result.error).toBe('Invalid 2FA token or backup code');
+      expect(result.error).toContain('Invalid 2FA token or backup code');
+    });
+
+    it('should track failed attempts and block verification after five failures', async () => {
+      mockUserModel.findById.mockResolvedValue(mockUser);
+      (verifyTOTPToken as jest.Mock).mockReturnValue(false);
+      let failedAttempts = 0;
+      jest.mocked(twoFactorRateLimiter.isLocked).mockImplementation(
+        async () => failedAttempts >= 5,
+      );
+      jest.mocked(twoFactorRateLimiter.incrementFailures).mockImplementation(
+        async () => ++failedAttempts,
+      );
+
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const result = await service.verifyHighRiskOperation2FA({
+          userId: 'user-123',
+          token: '000000',
+        });
+        expect(result.success).toBe(false);
+      }
+
+      const lockedResult = await service.verifyHighRiskOperation2FA({
+        userId: 'user-123',
+        token: '000000',
+      });
+
+      expect(lockedResult.error).toContain('locked');
+      expect(lockedResult.error).toContain('60 minutes');
+      expect(verifyTOTPToken).toHaveBeenCalledTimes(5);
+      expect(twoFactorRateLimiter.incrementFailures).toHaveBeenCalledTimes(5);
     });
   });
 
@@ -183,14 +241,15 @@ describe('TwoFactorWithdrawalService', () => {
         .toThrow('Cannot enable mandatory 2FA withdrawals without 2FA being enabled');
     });
 
-    it('should allow disabling without 2FA check', async () => {
+    it('should prevent disabling mandatory 2FA for withdrawals', async () => {
       mockUserModel.findById.mockResolvedValue(mockUser);
-      mockUserModel.updateMandatory2FAWithdrawals.mockResolvedValue();
 
-      await service.updateMandatory2FAWithdrawals('user-123', false);
+      await expect(service.updateMandatory2FAWithdrawals('user-123', false))
+        .rejects
+        .toThrow('2FA is required for all withdrawals and cannot be disabled');
 
       expect(mockUserModel.updateMandatory2FAWithdrawals)
-        .toHaveBeenCalledWith('user-123', false);
+        .not.toHaveBeenCalled();
     });
   });
 
@@ -209,7 +268,10 @@ describe('TwoFactorWithdrawalService', () => {
     });
 
     it('should return correct settings for user without 2FA', async () => {
-      const userWithout2FA = { ...mockUser, two_factor_enabled: false };
+      const userWithout2FA = {
+        ...mockUserWithoutMandatory,
+        two_factor_enabled: false,
+      };
       mockUserModel.findById.mockResolvedValue(userWithout2FA);
       (is2FAEnabled as jest.Mock).mockReturnValue(false);
 

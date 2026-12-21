@@ -236,6 +236,10 @@ authRoutes.post(
       const refreshToken = await generateRefreshToken(user.id);
       const permissions = await getUserPermissions(user.id);
 
+      if (deviceCheck.isNewDevice && user.email) {
+        void emailService.sendNewDeviceLoginAlert(user.email);
+      }
+
       res.json({
         message: "Login successful",
         token,

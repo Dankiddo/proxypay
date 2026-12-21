@@ -1,7 +1,11 @@
 import { UserModel } from '../models/users';
 import { is2FAEnabled, verifyTOTPToken } from '../auth/2fa';
 import { pool } from '../config/database';
-import { twoFactorRateLimiter } from './twoFactorRateLimiter';
+import {
+  twoFactorRateLimiter,
+  TWO_FACTOR_LOCKOUT_DURATION_MINUTES,
+  TWO_FACTOR_MAX_ATTEMPTS,
+} from './twoFactorRateLimiter';
 import bcrypt from 'bcrypt';
 import logger from '../utils/logger';
 
@@ -33,13 +37,15 @@ export class TwoFactorWithdrawalService {
       throw new Error('User not found');
     }
 
-    return user.mandatory2FAWithdrawals === true;
+    return true;
   }
 
   /**
-   * Verify 2FA token for withdrawal
+   * Verify 2FA for a high-risk operation.
    */
-  async verifyWithdrawal2FA(request: TwoFactorVerificationRequest): Promise<TwoFactorVerificationResult> {
+  async verifyHighRiskOperation2FA(
+    request: TwoFactorVerificationRequest,
+  ): Promise<TwoFactorVerificationResult> {
     const user = await this.userModel.findById(request.userId);
     if (!user) {
       return { success: false, error: 'User not found' };
@@ -48,11 +54,6 @@ export class TwoFactorWithdrawalService {
     // Check if 2FA is enabled for the user
     if (!is2FAEnabled(user)) {
       return { success: false, error: '2FA not enabled for user' };
-    }
-
-    // Check if user requires mandatory 2FA for withdrawals
-    if (!user.mandatory2FAWithdrawals) {
-      return { success: false, error: 'User has not opted into mandatory 2FA withdrawals' };
     }
 
     // Check if user is locked
@@ -72,7 +73,7 @@ export class TwoFactorWithdrawalService {
         logger.info({
           userId: request.userId,
           method: 'totp'
-        }, `[2FA] Successful TOTP verification for withdrawal`);
+        }, `[2FA] Successful TOTP verification for high-risk operation`);
         return { success: true, method: 'totp' };
       }
     }
@@ -86,28 +87,34 @@ export class TwoFactorWithdrawalService {
           userId: request.userId,
           method: 'backup',
           codeId: backupCodeResult.codeId
-        }, `[2FA] Successful backup code verification for withdrawal`);
+        }, `[2FA] Successful backup code verification for high-risk operation`);
         return { success: true, method: 'backup' };
       }
     }
 
     // Verification failed - increment count
     const newCount = await twoFactorRateLimiter.incrementFailures(request.userId);
-    const triesLeft = Math.max(0, 3 - newCount);
+    const triesLeft = Math.max(0, TWO_FACTOR_MAX_ATTEMPTS - newCount);
 
     logger.warn({
       userId: request.userId,
       hasToken: !!request.token,
       hasBackupCode: !!request.backupCode,
       triesRemaining: triesLeft
-    }, `[2FA] Failed 2FA verification for withdrawal`);
+    }, `[2FA] Failed 2FA verification for high-risk operation`);
 
     return { 
       success: false, 
       error: triesLeft > 0 
         ? `Invalid 2FA token or backup code. ${triesLeft} attempts remaining.` 
-        : 'Too many failed attempts. 2FA is now locked for 15 minutes.' 
+        : `Too many failed attempts. 2FA is now locked for ${TWO_FACTOR_LOCKOUT_DURATION_MINUTES} minutes.`
     };
+  }
+
+  async verifyWithdrawal2FA(
+    request: TwoFactorVerificationRequest,
+  ): Promise<TwoFactorVerificationResult> {
+    return this.verifyHighRiskOperation2FA(request);
   }
 
   /**
@@ -119,8 +126,12 @@ export class TwoFactorWithdrawalService {
       throw new Error('User not found');
     }
 
+    if (!enabled) {
+      throw new Error('2FA is required for all withdrawals and cannot be disabled');
+    }
+
     // If enabling mandatory 2FA, ensure user has 2FA enabled
-    if (enabled && !is2FAEnabled(user)) {
+    if (!is2FAEnabled(user)) {
       throw new Error('Cannot enable mandatory 2FA withdrawals without 2FA being enabled');
     }
 
@@ -150,7 +161,7 @@ export class TwoFactorWithdrawalService {
     const canEnableMandatory = has2FAEnabled;
 
     return {
-      mandatory2FAWithdrawals: user.mandatory2FAWithdrawals || false,
+      mandatory2FAWithdrawals: true,
       has2FAEnabled,
       canEnableMandatory
     };

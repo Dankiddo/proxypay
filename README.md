@@ -56,7 +56,7 @@ The sender and recipient interact with their familiar mobile money apps. Stellar
 - **Travel Rule Compliance** — FATF travel rule data collection for qualifying transactions
 - **GDPR / Privacy** — Data export, deletion, and consent management endpoints
 - **Sanctions Screening** — Automated screening against sanctions lists
-- **2FA (TOTP)** — Time-based one-time passwords via Speakeasy, required for withdrawals
+- **2FA (TOTP / backup codes)** — Required for withdrawals and payment-link creation
 - **RBAC** — Role-based access control via Casbin
 - **Rate Limiting & Audit Logging** — Multi-layer rate limiting with full audit trail
 - **PII Encryption** — AES-256-GCM encryption for sensitive data at rest
