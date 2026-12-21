@@ -1,3 +1,8 @@
+import {
+  assertTransferAmountMatchesInvoice,
+  declaredInvoiceTotal,
+} from "./amountValidation";
+
 /**
  * Accounting Integration Service (QuickBooks & Xero)
  *
@@ -62,6 +67,14 @@ export class AccountingService {
     if (!payload || !payload.amount || Number(payload.amount) <= 0) {
       throw new ValidationError("QuickBooks amount must be greater than zero.");
     }
+    const invoiceTotal = declaredInvoiceTotal(payload);
+    if (invoiceTotal !== undefined) {
+      try {
+        assertTransferAmountMatchesInvoice(payload.amount, invoiceTotal);
+      } catch {
+        throw new ValidationError("Transfer amount doesn't match invoice");
+      }
+    }
 
     // Handle mock transient failures (for backoff testing)
     if (this.qboFailAttempts > 0) {
@@ -107,6 +120,17 @@ export class AccountingService {
       throw new ValidationError(
         "Xero requires a valid transaction reference number.",
       );
+    }
+    if (!payload.amount || Number(payload.amount) <= 0) {
+      throw new ValidationError("Xero amount must be greater than zero.");
+    }
+    const invoiceTotal = declaredInvoiceTotal(payload);
+    if (invoiceTotal !== undefined) {
+      try {
+        assertTransferAmountMatchesInvoice(payload.amount, invoiceTotal);
+      } catch {
+        throw new ValidationError("Transfer amount doesn't match invoice");
+      }
     }
 
     // Handle mock transient failures (for backoff testing)

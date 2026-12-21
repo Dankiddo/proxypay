@@ -2,6 +2,7 @@ import express from "express";
 import request from "supertest";
 
 const mockAddSyncJob = jest.fn();
+const mockFindTransactionById = jest.fn();
 const mockGetSyncJobById = jest.fn();
 const mockGetSyncQueueStats = jest.fn();
 
@@ -31,6 +32,12 @@ jest.mock("../../middleware/rbac", () => ({
     },
 }));
 
+jest.mock("../../models/transaction", () => ({
+  TransactionModel: jest.fn().mockImplementation(() => ({
+    findById: mockFindTransactionById,
+  })),
+}));
+
 jest.mock("../../queue/syncQueue", () => ({
   addSyncJob: mockAddSyncJob,
   getSyncJobById: mockGetSyncJobById,
@@ -53,13 +60,17 @@ describe("accounting sync routes", () => {
 
   it("stores the authenticated user ID with an enqueued job", async () => {
     mockAddSyncJob.mockResolvedValue({ id: "job-1" });
+    mockFindTransactionById.mockResolvedValue({
+      id: "transaction-1",
+      amount: "100.00",
+    });
 
     const response = await request(buildApp())
       .post("/api/accounting/sync")
       .send({
         transactionId: "transaction-1",
         platform: "xero",
-        payload: { referenceNumber: "ref-1" },
+        payload: { referenceNumber: "ref-1", amount: "100.00" },
       });
 
     expect(response.status).toBe(202);
@@ -126,5 +137,57 @@ describe("accounting sync routes", () => {
       .set("x-role", "admin");
     expect(allowed.status).toBe(200);
     expect(mockGetSyncQueueStats).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a transfer amount that does not match the invoice total (#1129)", async () => {
+    mockFindTransactionById.mockResolvedValue({
+      id: "transaction-1",
+      amount: "100.00",
+    });
+
+    const response = await request(buildApp())
+      .post("/api/accounting/sync")
+      .send({
+        transactionId: "transaction-1",
+        platform: "quickbooks",
+        payload: { referenceNumber: "ref-1", amount: "99.99" },
+      });
+
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe("Transfer amount doesn't match invoice");
+    expect(mockAddSyncJob).not.toHaveBeenCalled();
+  });
+
+  it("rejects a declared invoice total that differs from the transfer amount (#1129)", async () => {
+    mockFindTransactionById.mockResolvedValue({
+      id: "transaction-1",
+      amount: "100.00",
+    });
+
+    const response = await request(buildApp())
+      .post("/api/accounting/sync")
+      .send({
+        transactionId: "transaction-1",
+        platform: "xero",
+        payload: { referenceNumber: "ref-1", amount: "100.00", invoiceTotal: "90.00" },
+      });
+
+    expect(response.status).toBe(400);
+    expect(mockAddSyncJob).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 when the transaction does not belong to the user (#1129)", async () => {
+    mockFindTransactionById.mockResolvedValue(null);
+
+    const response = await request(buildApp())
+      .post("/api/accounting/sync")
+      .send({
+        transactionId: "missing",
+        platform: "xero",
+        payload: { referenceNumber: "ref-1", amount: "100.00" },
+      });
+
+    expect(response.status).toBe(404);
+    expect(mockAddSyncJob).not.toHaveBeenCalled();
   });
 });

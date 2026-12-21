@@ -7,6 +7,13 @@ import {
 } from "../queue/syncQueue";
 import { authenticateToken } from "../middleware/auth";
 import { requirePermission } from "../middleware/rbac";
+import { TransactionModel } from "../models/transaction";
+import {
+  assertTransferAmountMatchesInvoice,
+  declaredInvoiceTotal,
+} from "../services/accounting/amountValidation";
+
+const transactionModel = new TransactionModel();
 
 export const accountingRoutes = Router();
 
@@ -36,6 +43,49 @@ accountingRoutes.post("/sync", async (req: Request, res: Response) => {
     return res
       .status(400)
       .json({ error: "Missing or invalid parameter: payload" });
+  }
+
+  if (
+    payload.amount === undefined ||
+    payload.amount === null ||
+    payload.amount === ""
+  ) {
+    return res
+      .status(400)
+      .json({ error: "Missing required parameter: payload.amount" });
+  }
+
+  // The amount being posted must match the stored transaction (invoice)
+  // total. Comparing only against a client-supplied total would let a
+  // caller post any amount, so the authoritative total is loaded here
+  // and a mismatch is rejected before the job is enqueued.
+  let transaction;
+  try {
+    transaction = await transactionModel.findById(
+      transactionId,
+      req.jwtUser!.userId,
+    );
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({
+      error: "Failed to validate transfer amount",
+      message,
+    });
+  }
+  if (!transaction) {
+    return res.status(404).json({ error: "Transaction not found" });
+  }
+
+  try {
+    assertTransferAmountMatchesInvoice(payload.amount, transaction.amount);
+    const invoiceTotal = declaredInvoiceTotal(payload);
+    if (invoiceTotal !== undefined) {
+      assertTransferAmountMatchesInvoice(payload.amount, invoiceTotal);
+    }
+  } catch {
+    return res
+      .status(400)
+      .json({ error: "Transfer amount doesn't match invoice" });
   }
 
   const syncId = crypto.randomUUID();
