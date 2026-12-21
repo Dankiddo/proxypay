@@ -92,6 +92,8 @@ import {
   linkStoredKey,
   UploadGateResult,
 } from "../services/fileSecurityService";
+import { validateRequest } from "../middleware/validation";
+import { disputeResolveSchema } from "../validation/requestSchemas";
 
 const VALID_STATUSES: DisputeStatus[] = [
   "open",
@@ -340,6 +342,7 @@ disputeRoutes.post(
   "/:disputeId/resolve",
   requireAuth,
   requirePermission("dispute:manage"),
+  validateRequest(disputeResolveSchema),
   async (req: Request, res: Response) => {
     const { action, resolution, adminId } = req.body;
 
