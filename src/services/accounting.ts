@@ -9,6 +9,12 @@ import {
 } from "../queue/accountingTokenRefreshQueue";
 import logger from "../utils/logger";
 import { withRetry, WithRetryOptions } from "./retry";
+import {
+  assertTransferAmountMatchesInvoice,
+  type AmountInput,
+} from "./accounting/amountValidation";
+
+export { assertTransferAmountMatchesInvoice } from "./accounting/amountValidation";
 
 export enum AccountingProvider {
   QUICKBOOKS = "quickbooks",
@@ -1495,6 +1501,14 @@ export class AccountingService {
       lineItems.push(feeLine);
     }
 
+    // The bill total (amount + fee line items) must match the transfer
+    // total before it is posted to Xero.
+    const billTotal = lineItems.reduce(
+      (sum, line) => sum + line.Quantity * line.UnitAmount,
+      0,
+    );
+    assertTransferAmountMatchesInvoice(billTotal, transaction.amount + transaction.fee);
+
     const bill = {
       Type: "ACCPAY",
       Contact: {
@@ -1595,7 +1609,22 @@ export class AccountingService {
     referenceNumber: string;
     provider: string;
     createdAt: Date;
+    /** Invoice/transaction total this transfer settles, when known. */
+    invoiceTotal?: AmountInput;
   }): Promise<void> {
+    // Reject inconsistent amounts before posting to any provider: the
+    // transfer amount must be a positive, finite value and, when the
+    // invoice total is known, must match it exactly to the cent.
+    if (!Number.isFinite(transaction.amount) || transaction.amount <= 0) {
+      throw new Error("Transfer amount doesn't match invoice");
+    }
+    if (!Number.isFinite(transaction.fee) || transaction.fee < 0) {
+      throw new Error("Transfer amount doesn't match invoice");
+    }
+    if (transaction.invoiceTotal !== undefined) {
+      assertTransferAmountMatchesInvoice(transaction.amount, transaction.invoiceTotal);
+    }
+
     const connections = await this.getUserConnections(transaction.userId);
     if (connections.length === 0) return;
 
@@ -1726,6 +1755,11 @@ export class AccountingService {
       ],
       CurrencyRef: transaction.currency ? { value: transaction.currency } : undefined,
     };
+
+    assertTransferAmountMatchesInvoice(
+      payload.Line.reduce((sum, line) => sum + line.Amount, 0),
+      transaction.amount,
+    );
 
     await axios.post(
       `https://quickbooks.api.intuit.com/v3/company/${connection.realmId}/salesreceipt`,
