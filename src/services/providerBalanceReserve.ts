@@ -10,6 +10,7 @@
  */
 
 import { queryRead } from "../config/database";
+import logger from "../utils/logger";
 import {
   getBalanceReserveConfig,
   type ProviderName,
@@ -225,7 +226,7 @@ async function sendLowBalanceNotification(
         }),
       });
     } catch (err) {
-      console.warn(
+      logger.warn(
         `[provider-balance-reserve] Ops webhook failed: ${toErrorMessage(err)}`,
       );
     }
@@ -273,7 +274,10 @@ export class ProviderBalanceReserveService {
             currency: cfg.currency,
           }));
 
-          currentBalance = cached.availableBalance;
+          currentBalance =
+            typeof cached.availableBalance === "number"
+              ? cached.availableBalance
+              : Number.parseFloat(cached.availableBalance) || 0;
           balanceMeta = {
             fetchedAt: cached.fetchedAt,
             ageMs: cached.ageMs,
@@ -282,13 +286,13 @@ export class ProviderBalanceReserveService {
           };
 
           if (cached.stale) {
-            console.warn(
+            logger.warn(
               `[provider-balance-reserve] ${provider} balance cache is stale ` +
                 `(${cached.ageMs}ms old)${cached.warning ? ` — ${cached.warning}` : ""}`,
             );
           }
         } catch (err) {
-          console.error(
+          logger.error(
             `[provider-balance-reserve] Could not fetch balance for ${provider}: ${toErrorMessage(err)}`,
           );
         }
@@ -299,7 +303,7 @@ export class ProviderBalanceReserveService {
             cfg.forecastWindowDays,
           );
         } catch (err) {
-          console.warn(
+          logger.warn(
             `[provider-balance-reserve] Could not compute outflow for ${provider}: ${toErrorMessage(err)}`,
           );
         }
@@ -321,12 +325,12 @@ export class ProviderBalanceReserveService {
               config.opsNotificationWebhookUrl,
             );
           } catch (err) {
-            console.error(
+            logger.error(
               `[provider-balance-reserve] Failed to send notification for ${provider}: ${toErrorMessage(err)}`,
             );
           }
         } else {
-          console.log(
+          logger.info(
             `[provider-balance-reserve] ${provider.toUpperCase()} OK — ` +
               `${currentBalance.toLocaleString()} ${cfg.currency} ` +
               `(${snapshot.percentageOfReserve}% of reserve)`,
@@ -355,12 +359,12 @@ export class ProviderBalanceReserveService {
       try {
         await ProviderBalanceReserveService.runCheck();
       } catch (err) {
-        console.error(
+        logger.error(
           `[provider-balance-reserve] Unexpected error during check: ${toErrorMessage(err)}`,
         );
       }
     }, intervalMs);
-    console.log(
+    logger.info(
       `[provider-balance-reserve] Monitoring started (interval: ${intervalMs}ms)`,
     );
   }

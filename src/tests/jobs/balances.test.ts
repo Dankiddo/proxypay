@@ -129,4 +129,47 @@ describe("runProviderBalanceAlertJob", () => {
       "[balances] Low provider balances detected but no alert webhook URL is configured",
     );
   });
+
+  it("preserves string balances verbatim in the alert payload (Issue #1051)", async () => {
+    process.env.BALANCE_ALERT_WEBHOOK_URL = "https://alerts.example.com/webhook";
+    process.env.MTN_MIN_BALANCE_THRESHOLD = "1000";
+    process.env.AIRTEL_MIN_BALANCE_THRESHOLD = "1000";
+
+    jest
+      .spyOn(MTNProvider.prototype, "getOperationalBalance")
+      .mockResolvedValue({
+        success: true,
+        // Value exceeds Number.MAX_SAFE_INTEGER precision.
+        data: { availableBalance: "9007199254740993.25", currency: "XAF" },
+      });
+
+    jest
+      .spyOn(AirtelService.prototype, "getOperationalBalance")
+      .mockResolvedValue({
+        success: true,
+        data: { availableBalance: 2000, currency: "NGN" },
+      });
+
+    const fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+    (globalThis as unknown as { fetch: typeof fetch }).fetch =
+      fetchMock as unknown as typeof fetch;
+
+    await runProviderBalanceAlertJob();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const [, init] = fetchMock.mock.calls[0] as [
+      string,
+      { body: string; method: string },
+    ];
+    const payload = JSON.parse(init.body);
+    expect(payload.providers).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          provider: "mtn",
+          availableBalance: "9007199254740993.25",
+        }),
+      ]),
+    );
+  });
 });

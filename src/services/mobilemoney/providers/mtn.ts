@@ -1,7 +1,14 @@
 import axios from "axios";
 import { randomUUID } from "crypto";
+import { redisClient } from "../../../config/redis";
 import logger from "../../../utils/logger";
 import { maskPII } from "../../../utils/masking";
+
+/**
+ * Access tokens are cached for slightly less than MTN's 3600s validity window
+ * so a cached token is always replaced before it expires (Issue #1050).
+ */
+const MTN_TOKEN_CACHE_TTL_SECONDS = 3300;
 
 interface MtnBalanceResponse {
   availableBalance?: string | number;
@@ -26,20 +33,40 @@ export class MTNProvider {
   private apiKey: string;
   private apiSecret: string;
   private subscriptionKey: string;
-  private baseUrl = "https://sandbox.momodeveloper.mtn.com";
+  private baseUrl: string;
   private environment: string;
+  /** Per-instance in-memory token copy, used when Redis is unavailable. */
+  private cachedToken: string | null = null;
+  private cachedTokenExpiresAt = 0;
+  /** In-flight token fetch shared by concurrent callers of this instance. */
+  private tokenFetchInFlight: Promise<string> | null = null;
 
   constructor() {
     this.apiKey = process.env.MTN_API_KEY || "";
     this.apiSecret = process.env.MTN_API_SECRET || "";
     this.subscriptionKey = process.env.MTN_SUBSCRIPTION_KEY || "";
-    this.environment = process.env.MTN_TARGET_ENVIRONMENT || "sandbox";
-    if (process.env.MTN_BASE_URL) {
-      this.baseUrl = process.env.MTN_BASE_URL;
-    }
+    // Resolve the target environment explicitly: an explicit
+    // MTN_TARGET_ENVIRONMENT wins; otherwise a production deployment must
+    // never be silently pointed at the sandbox host (Issue #1048).
+    const targetEnvironment = process.env.MTN_TARGET_ENVIRONMENT;
+    this.environment =
+      targetEnvironment ||
+      (process.env.NODE_ENV === "production" ? "production" : "sandbox");
+    // MTN only exposes a prefixed host for the sandbox; every other target
+    // environment is served from the live API host.
+    this.baseUrl =
+      process.env.MTN_BASE_URL ||
+      (this.environment === "sandbox"
+        ? "https://sandbox.momodeveloper.mtn.com"
+        : "https://momodeveloper.mtn.com");
   }
 
-  private async getAccessToken(): Promise<string> {
+  private get tokenCacheKey(): string {
+    return `mtn:access-token:${this.environment}`;
+  }
+
+  /** Fetch a brand-new access token from MTN (no cache reads or writes). */
+  private async fetchAccessTokenFromMtn(): Promise<string> {
     const response = await axios.post(
       `${this.baseUrl}/collection/token/`,
       undefined,
@@ -61,6 +88,122 @@ export class MTNProvider {
     return token;
   }
 
+  /** Read a cached token from the instance memory, then Redis. */
+  private async readCachedToken(): Promise<string | null> {
+    if (this.cachedToken && Date.now() < this.cachedTokenExpiresAt) {
+      return this.cachedToken;
+    }
+
+    try {
+      if (redisClient.isOpen) {
+        const cached = await redisClient.get(this.tokenCacheKey);
+        if (cached) {
+          this.cachedToken = cached;
+          this.cachedTokenExpiresAt =
+            Date.now() + MTN_TOKEN_CACHE_TTL_SECONDS * 1000;
+          return cached;
+        }
+      }
+    } catch (error) {
+      // A cache problem must never fail a payment; fall through to a fetch.
+      logger.warn(
+        { err: error, environment: this.environment },
+        "MTN: failed to read cached access token",
+      );
+    }
+
+    return null;
+  }
+
+  /** Persist a token in instance memory and (best-effort) in Redis. */
+  private async storeCachedToken(token: string): Promise<void> {
+    this.cachedToken = token;
+    this.cachedTokenExpiresAt =
+      Date.now() + MTN_TOKEN_CACHE_TTL_SECONDS * 1000;
+
+    try {
+      if (redisClient.isOpen) {
+        await redisClient.setEx(
+          this.tokenCacheKey,
+          MTN_TOKEN_CACHE_TTL_SECONDS,
+          token,
+        );
+      }
+    } catch (error) {
+      logger.warn(
+        { err: error, environment: this.environment },
+        "MTN: failed to cache access token",
+      );
+    }
+  }
+
+  /** Drop the cached token (best-effort) after credentials were rejected. */
+  private async clearCachedToken(): Promise<void> {
+    this.cachedToken = null;
+    this.cachedTokenExpiresAt = 0;
+
+    try {
+      if (redisClient.isOpen) {
+        await redisClient.del(this.tokenCacheKey);
+      }
+    } catch {
+      // Best-effort only.
+    }
+  }
+
+  private static isAuthRejection(error: unknown): boolean {
+    const status = (error as { response?: { status?: number } })?.response
+      ?.status;
+    return status === 401 || status === 403;
+  }
+
+  private async fetchAndCacheToken(fresh: boolean): Promise<string> {
+    try {
+      const token = await this.fetchAccessTokenFromMtn();
+      if (!fresh) {
+        await this.storeCachedToken(token);
+      }
+      return token;
+    } catch (error) {
+      if (MTNProvider.isAuthRejection(error)) {
+        // The cached token was likely issued by the now-rejected credentials.
+        await this.clearCachedToken();
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Resolve the MTN access token, preferring the Redis-backed cache with an
+   * in-memory fallback (Issue #1050). Concurrent callers on one instance
+   * share a single in-flight fetch. With `fresh: true` the cache is bypassed
+   * entirely so credential revocation is still detected.
+   */
+  private async getAccessToken(
+    options: { fresh?: boolean } = {},
+  ): Promise<string> {
+    const fresh = options.fresh === true;
+
+    if (!fresh) {
+      const cached = await this.readCachedToken();
+      if (cached) return cached;
+      if (this.tokenFetchInFlight) return this.tokenFetchInFlight;
+    }
+
+    const promise = this.fetchAndCacheToken(fresh);
+    if (!fresh) {
+      this.tokenFetchInFlight = promise;
+    }
+
+    try {
+      return await promise;
+    } finally {
+      if (this.tokenFetchInFlight === promise) {
+        this.tokenFetchInFlight = null;
+      }
+    }
+  }
+
   /**
    * Probes whether the configured credentials are still accepted by MTN by
    * requesting a fresh access token. Used by the provider token watchdog to
@@ -72,7 +215,9 @@ export class MTNProvider {
     error?: unknown;
   }> {
     try {
-      const token = await this.getAccessToken();
+      // Always request a fresh token: the watchdog must observe revoked
+      // credentials, so this probe bypasses and does not populate the cache.
+      const token = await this.getAccessToken({ fresh: true });
       return { success: Boolean(token) };
     } catch (error: any) {
       const status = error?.response?.status;
@@ -98,14 +243,23 @@ export class MTNProvider {
         },
       );
 
+      // Preserve the provider's value verbatim: MTN returns the balance as a
+      // string, and converting it through parseFloat silently loses precision
+      // on large amounts (Issue #1051). Numbers are kept as-is.
       const availableRaw =
-        response.data.availableBalance ?? response.data.balance ?? 0;
-      const availableBalance =
-        typeof availableRaw === "number"
-          ? availableRaw
-          : Number.parseFloat(String(availableRaw));
-
-      if (!Number.isFinite(availableBalance)) {
+        response.data.availableBalance ?? response.data.balance;
+      let availableBalance: string | number;
+      if (typeof availableRaw === "string") {
+        if (availableRaw.trim() === "") {
+          throw new Error("Invalid MTN balance response");
+        }
+        availableBalance = availableRaw;
+      } else if (
+        typeof availableRaw === "number" &&
+        Number.isFinite(availableRaw)
+      ) {
+        availableBalance = availableRaw;
+      } else {
         throw new Error("Invalid MTN balance response");
       }
 
@@ -125,6 +279,7 @@ export class MTNProvider {
     phoneNumber: string,
     amount: string,
     requestId?: string,
+    currency?: string,
   ) {
     const log = requestId ? logger.child({ requestId }) : logger;
     log.info(maskPII({ phoneNumber, amount }), "MTN: Requesting payment");
@@ -135,7 +290,9 @@ export class MTNProvider {
         `${this.baseUrl}/collection/v1_0/requesttopay`,
         {
           amount,
-          currency: "EUR",
+          // Merchant-requested currency when provided; EUR remains the
+          // backward-compatible default (Issue #1049).
+          currency: currency || "EUR",
           externalId: randomUUID(),
           payer: { partyIdType: "MSISDN", partyId: phoneNumber },
           payerMessage: "Payment for Stellar deposit",
@@ -144,7 +301,7 @@ export class MTNProvider {
         {
           headers: {
             "Ocp-Apim-Subscription-Key": this.subscriptionKey,
-            "X-Target-Environment": "sandbox",
+            "X-Target-Environment": this.environment,
           },
         },
       );

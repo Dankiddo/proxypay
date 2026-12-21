@@ -1,3 +1,4 @@
+import logger from "../utils/logger";
 import { AirtelService } from "../services/mobilemoney/providers/airtel";
 import { MTNProvider } from "../services/mobilemoney/providers/mtn";
 
@@ -5,7 +6,8 @@ type ProviderName = "mtn" | "airtel";
 
 interface ProviderBalance {
   provider: ProviderName;
-  availableBalance: number;
+  /** Preserved verbatim from the provider — MTN reports a string (Issue #1051). */
+  availableBalance: number | string;
   currency: string;
   threshold: number;
 }
@@ -13,7 +15,7 @@ interface ProviderBalance {
 interface ProviderBalanceApiResult {
   success: boolean;
   data?: {
-    availableBalance: number;
+    availableBalance: number | string;
     currency: string;
   };
   error?: unknown;
@@ -63,6 +65,19 @@ function toErrorMessage(error: unknown): string {
   return String(error);
 }
 
+/**
+ * Threshold decisions parse the balance only at this boundary; the alert
+ * payload keeps the provider's original string so full precision survives.
+ */
+function isBelowThreshold(balance: ProviderBalance): boolean {
+  const numeric =
+    typeof balance.availableBalance === "number"
+      ? balance.availableBalance
+      : Number.parseFloat(balance.availableBalance);
+  // An unparsable balance is treated as low so treasury is alerted rather than silenced.
+  return Number.isFinite(numeric) ? numeric < balance.threshold : true;
+}
+
 async function fetchProviderBalance(
   provider: ProviderName,
   threshold: number,
@@ -71,7 +86,7 @@ async function fetchProviderBalance(
   const result = await fetchBalance();
 
   if (!result.success || !result.data) {
-    console.error(
+    logger.error(
       `[balances] Failed to fetch ${provider.toUpperCase()} balance: ${toErrorMessage(result.error)}`,
     );
     return null;
@@ -117,23 +132,21 @@ export async function runProviderBalanceAlertJob(): Promise<void> {
   );
 
   if (available.length === 0) {
-    console.warn("[balances] No provider balances were available");
+    logger.warn("[balances] No provider balances were available");
     return;
   }
 
-  const lowBalances = available.filter(
-    (balance) => balance.availableBalance < balance.threshold,
-  );
+  const lowBalances = available.filter(isBelowThreshold);
 
   if (lowBalances.length === 0) {
-    console.log("[balances] All provider balances are above thresholds");
+    logger.info("[balances] All provider balances are above thresholds");
     return;
   }
 
   const webhookUrls = resolveAlertWebhookUrls();
 
   if (webhookUrls.length === 0) {
-    console.warn(
+    logger.warn(
       "[balances] Low provider balances detected but no alert webhook URL is configured",
     );
     return;
@@ -150,13 +163,13 @@ export async function runProviderBalanceAlertJob(): Promise<void> {
     try {
       await postAlert(webhookUrl, payload);
     } catch (error) {
-      console.error(
+      logger.error(
         `[balances] Failed to send balance alert to ${webhookUrl}: ${toErrorMessage(error)}`,
       );
     }
   }
 
-  console.warn(
+  logger.warn(
     `[balances] Alerted treasury for ${lowBalances.length} low balance provider(s)`,
   );
 }
