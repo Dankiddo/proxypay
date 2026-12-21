@@ -1,4 +1,5 @@
 import logger from "../utils/logger";
+import { criticalConfigBackupService } from "./criticalConfigBackupService";
 
 export interface ProviderConfiguration {
   providerId: string;
@@ -105,6 +106,13 @@ export class ProviderConfigService {
     this.history.set(providerId, hist);
 
     this.configs.set(providerId, newConfig);
+    await criticalConfigBackupService.backupConfigChangeBestEffort({
+      configType: "provider_configuration",
+      configId: providerId,
+      action: "UPDATE",
+      previousValue: existing,
+      newValue: newConfig,
+    });
     logger.info({ providerId, version: nextVersion }, "Provider configuration updated successfully");
     return newConfig;
   }
@@ -136,8 +144,16 @@ export class ProviderConfigService {
       updatedAt: new Date(),
     };
 
+    const beforeRollback = this.configs.get(providerId);
     this.configs.set(providerId, restored);
     hist.push({ ...restored });
+    await criticalConfigBackupService.backupConfigChangeBestEffort({
+      configType: "provider_configuration",
+      configId: providerId,
+      action: "ROLLBACK",
+      previousValue: beforeRollback ?? null,
+      newValue: restored,
+    });
 
     logger.warn({ providerId, rolledBackToVersion: previous.version }, "Rolled back provider configuration");
     return restored;

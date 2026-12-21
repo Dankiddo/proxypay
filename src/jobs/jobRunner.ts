@@ -5,9 +5,62 @@ import { jobFailuresTotal, workerStartFailuresTotal } from "../utils/metrics";
 export interface JobConfig {
   name: string;
   schedule: string;
-  handler: () => Promise<void>;
+  /**
+   * Job body. Receives an AbortSignal that fires when the job exceeds its
+   * timeout, so cooperative jobs can stop their own work; the scheduler
+   * stops waiting either way (a hung job can no longer block its slot).
+   */
+  handler: (signal: AbortSignal) => Promise<void>;
   /** Page on-call via PagerDuty when this job fails. */
   critical?: boolean;
+  /** Kill/wait limit for this run. Defaults to 5 minutes (1 hour if heavy). */
+  timeoutMs?: number;
+  /** Heavy jobs (reconciliation, backups, reports) get a 1-hour limit. */
+  heavy?: boolean;
+}
+
+export const DEFAULT_JOB_TIMEOUT_MS = 5 * 60 * 1000;
+export const HEAVY_JOB_TIMEOUT_MS = 60 * 60 * 1000;
+
+export class JobTimeoutError extends Error {
+  constructor(jobName: string, timeoutMs: number) {
+    super(`Job "${jobName}" exceeded its timeout of ${timeoutMs}ms and was killed`);
+    this.name = "JobTimeoutError";
+  }
+}
+
+export function resolveJobTimeoutMs(job: JobConfig): number {
+  if (job.timeoutMs !== undefined) {
+    if (!Number.isFinite(job.timeoutMs) || job.timeoutMs <= 0) {
+      throw new Error(`Job "${job.name}" has an invalid timeoutMs: ${job.timeoutMs}`);
+    }
+    return job.timeoutMs;
+  }
+  return job.heavy ? HEAVY_JOB_TIMEOUT_MS : DEFAULT_JOB_TIMEOUT_MS;
+}
+
+/** Run a handler under a timeout; rejects with JobTimeoutError on expiry. */
+export async function runWithTimeout(
+  job: JobConfig,
+): Promise<void> {
+  const timeoutMs = resolveJobTimeoutMs(job);
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new JobTimeoutError(job.name, timeoutMs));
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => job.handler(controller.signal)),
+      timeout,
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 let failureAlerting: PagerDutyService | null = null;
@@ -29,7 +82,7 @@ export async function runJob(
 ): Promise<void> {
   console.log(`[${job.name}] Starting job`);
   try {
-    await job.handler();
+    await runWithTimeout(job);
     console.log(`[${job.name}] Completed`);
   } catch (err) {
     jobFailuresTotal.inc({ job_name: job.name });
