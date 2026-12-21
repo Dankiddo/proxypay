@@ -9,12 +9,21 @@ export enum InvoiceStatus {
   Cancelled = 'cancelled',
 }
 
+export enum InvoiceType {
+  /** Covers a user's billing period; has no transactionId. */
+  Monthly = 'monthly',
+  /** Covers a single transaction. */
+  Transaction = 'transaction',
+}
+
 export interface Invoice {
   id: string;
   invoiceNumber: string;
   userId: string;
   merchantId?: string;
   templateId?: string;
+  transactionId?: string;
+  invoiceType?: InvoiceType;
   billingMonth: number;
   billingYear: number;
   currencySummary: Record<string, any>;
@@ -41,12 +50,13 @@ export class InvoiceModel {
         invoice_number, user_id, merchant_id, template_id,
         billing_month, billing_year, currency_summary, status,
         pdf_storage_key, pdf_size_bytes, sent_at, email_message_id,
-        delivery_error, generated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        delivery_error, generated_at, transaction_id, invoice_type
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
       RETURNING id, invoice_number, user_id, merchant_id, template_id,
                 billing_month, billing_year, currency_summary, status,
                 pdf_storage_key, pdf_size_bytes, sent_at, email_message_id,
-                delivery_error, generated_at, created_at, updated_at`,
+                delivery_error, generated_at, transaction_id, invoice_type,
+                created_at, updated_at`,
       [
         invoiceNumber,
         invoice.userId,
@@ -62,6 +72,8 @@ export class InvoiceModel {
         invoice.emailMessageId,
         invoice.deliveryError,
         invoice.generatedAt,
+        invoice.transactionId ?? null,
+        invoice.invoiceType ?? InvoiceType.Monthly,
       ]
     );
 
@@ -136,8 +148,23 @@ export class InvoiceModel {
   ): Promise<Invoice | null> {
     const { rows } = await pool.query<any>(
       `SELECT * FROM invoices
-       WHERE user_id = $1 AND billing_month = $2 AND billing_year = $3`,
+       WHERE user_id = $1 AND billing_month = $2 AND billing_year = $3
+         AND transaction_id IS NULL`,
       [userId, billingMonth, billingYear]
+    );
+    return rows.length > 0 ? this.mapRow(rows[0]) : null;
+  }
+
+  /**
+   * Find the invoice of a given type issued for a transaction
+   */
+  async findByTransactionAndType(
+    transactionId: string,
+    invoiceType: InvoiceType
+  ): Promise<Invoice | null> {
+    const { rows } = await pool.query<any>(
+      `SELECT * FROM invoices WHERE transaction_id = $1 AND invoice_type = $2`,
+      [transactionId, invoiceType]
     );
     return rows.length > 0 ? this.mapRow(rows[0]) : null;
   }
@@ -248,6 +275,8 @@ export class InvoiceModel {
       invoiceNumber: row.invoice_number,
       userId: row.user_id,
       merchantId: row.merchant_id,
+      transactionId: row.transaction_id ?? undefined,
+      invoiceType: row.invoice_type,
       templateId: row.template_id,
       billingMonth: row.billing_month,
       billingYear: row.billing_year,

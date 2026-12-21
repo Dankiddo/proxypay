@@ -1,5 +1,6 @@
 import { rabbitMQManager, EXCHANGES, ROUTING_KEYS } from "./rabbitmq";
 import { TransactionModel, TransactionStatus } from "../models/transaction";
+import logger from "../utils/logger";
 
 export const TRANSACTION_QUEUE_NAME = "transaction-processing-queue";
 
@@ -14,6 +15,8 @@ export interface TransactionJobData {
   stellarAddress: string;
   requestId?: string;
   _traceId?: string;
+  /** Set when the worker requeues a job after a provider outage. */
+  isProviderRequeue?: boolean;
 }
 
 export interface TransactionJobResult {
@@ -44,7 +47,10 @@ export async function addTransactionJob(
     data
   );
   
-  console.log(`[Queue] Added transaction job to RabbitMQ: ${data.transactionId}`);
+  logger.info(
+    { transactionId: data.transactionId },
+    "[Queue] Added transaction job to RabbitMQ",
+  );
   return { id: data.transactionId }; // Return something compatible
 }
 
@@ -85,15 +91,15 @@ export async function getQueueStats() {
 
 export async function pauseQueue() {
   // Needs integration with RabbitMQ consumer control
-  console.warn("pauseQueue not fully implemented for RabbitMQ migration");
+  logger.warn("pauseQueue not fully implemented for RabbitMQ migration");
 }
 
 export async function resumeQueue() {
-  console.warn("resumeQueue not fully implemented for RabbitMQ migration");
+  logger.warn("resumeQueue not fully implemented for RabbitMQ migration");
 }
 
 export async function drainQueue() {
   // Purging a queue in RabbitMQ
-  console.warn("drainQueue not fully implemented for RabbitMQ migration");
+  logger.warn("drainQueue not fully implemented for RabbitMQ migration");
 }
 

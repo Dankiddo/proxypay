@@ -1,4 +1,7 @@
-import { ReceiptTemplateService } from "../../src/services/receiptTemplateService";
+import {
+  RECEIPT_FIELD_LIMITS,
+  ReceiptTemplateService,
+} from "../../src/services/receiptTemplateService";
 import { ReceiptTemplateModel } from "../../src/models/receiptTemplate";
 
 function mockModel(overrides: Partial<ReceiptTemplateModel> = {}): ReceiptTemplateModel {
@@ -75,6 +78,73 @@ describe("ReceiptTemplateService (Handlebars rendering)", () => {
 
       expect(result.renderingEngine).toBe("built-in");
       expect(result.html).toContain("Mobile Money");
+    });
+  });
+
+  describe("oversized template variables", () => {
+    const huge = "x".repeat(1024 * 1024);
+
+    it("bounds the output when every variable is oversized", async () => {
+      (model.findActive as jest.Mock).mockResolvedValue(null);
+
+      const result = await service.renderReceipt({
+        transaction: buildTransaction({
+          id: huge,
+          referenceNumber: huge,
+          provider: huge,
+          status: huge,
+          phoneNumber: huge,
+          stellarAddress: huge,
+          transactionHash: huge,
+          currency: huge,
+        }),
+        businessName: huge,
+        logoUrl: `https://example.com/${huge}`,
+        primaryColor: huge,
+        locale: huge,
+      });
+
+      expect(result.html.length).toBeLessThan(10_000);
+      expect(result.plain.length).toBeLessThan(10_000);
+      expect(result.html).not.toContain("<img");
+      expect(result.html).toContain("#0f172a");
+    });
+
+    it("bounds stored branding used by a custom template", async () => {
+      (model.findActive as jest.Mock).mockResolvedValue({
+        id: "tpl-huge",
+        merchantId: "m1",
+        name: "standard-receipt",
+        version: 1,
+        htmlBody:
+          "{{branding.businessName}}|{{branding.footerText}}|{{branding.raw.address}}|{{transaction.phoneNumber}}",
+        plainBody: null,
+        branding: { businessName: huge, footerText: huge, address: huge },
+      });
+
+      const { html } = await service.renderReceipt({
+        transaction: buildTransaction({ phoneNumber: huge }),
+        merchantId: "m1",
+      });
+
+      expect(html.split("|").map((part) => part.length)).toEqual([
+        RECEIPT_FIELD_LIMITS.businessName,
+        RECEIPT_FIELD_LIMITS.footerText,
+        RECEIPT_FIELD_LIMITS.address,
+        RECEIPT_FIELD_LIMITS.identifier,
+      ]);
+    });
+
+    it("keeps values at the limit and does not split emoji", async () => {
+      (model.findActive as jest.Mock).mockResolvedValue(null);
+      const limit = RECEIPT_FIELD_LIMITS.businessName;
+      const exact = "a".repeat(limit);
+      const emoji = `${"a".repeat(limit - 2)}😀😀`;
+      const render = (businessName: string) =>
+        service.renderReceipt({ transaction: buildTransaction(), businessName });
+
+      expect((await render(exact)).html).toContain(exact);
+      expect((await render(emoji)).html).toContain(`>${"a".repeat(limit - 2)}…<`);
     });
   });
 
