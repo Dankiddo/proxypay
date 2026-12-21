@@ -76,6 +76,10 @@ describe("DisputeService", () => {
   it("lets admin reverse a disputed payment", async () => {
     const dispute = baseDispute({ status: "investigating" });
     jest.spyOn(DisputeModel.prototype, "findById").mockResolvedValue(dispute);
+    jest.spyOn(TransactionModel.prototype, "findById").mockResolvedValue({
+      ...baseTransaction,
+      status: TransactionStatus.Completed,
+    });
     jest.spyOn(DisputeModel.prototype, "update").mockResolvedValue(
       baseDispute({
         status: "reversed",
@@ -109,6 +113,26 @@ describe("DisputeService", () => {
       "admin-1",
       expect.stringContaining("reversed"),
     );
+  });
+
+  it("rejects reversing a transaction that is already reversed", async () => {
+    jest
+      .spyOn(DisputeModel.prototype, "findById")
+      .mockResolvedValue(baseDispute({ status: "investigating" }));
+    jest.spyOn(TransactionModel.prototype, "findById").mockResolvedValue({
+      ...baseTransaction,
+      status: TransactionStatus.Reversed,
+    });
+    const updateDispute = jest.spyOn(DisputeModel.prototype, "update");
+    const updateStatus = jest.spyOn(TransactionModel.prototype, "updateStatus");
+
+    const svc = new DisputeService();
+    await expect(
+      svc.resolvePayment("d1", "reverse", "duplicate reversal", "admin-1"),
+    ).rejects.toThrow("Cannot reverse a reversal");
+
+    expect(updateDispute).not.toHaveBeenCalled();
+    expect(updateStatus).not.toHaveBeenCalled();
   });
 
   it("lets admin uphold a disputed payment", async () => {

@@ -106,6 +106,18 @@ describe("EmailService", () => {
     );
   });
 
+  it("should send a new-device login alert", async () => {
+    await emailService.sendNewDeviceLoginAlert("user@example.com");
+
+    expect(mockSendMail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: "user@example.com",
+        subject: "New device login to your account",
+        text: "Your account was accessed from a new device. If this wasn't you, change your password.",
+      }),
+    );
+  });
+
   it("should skip email sending in test environment", async () => {
     process.env.NODE_ENV = "test";
 

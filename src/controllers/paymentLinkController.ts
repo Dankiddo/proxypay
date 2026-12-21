@@ -34,6 +34,7 @@ const ProcessPaymentSchema = z.object({
   phoneNumber: z.string().min(1).max(32),
   provider: z.string().min(1).max(32),
 });
+import { twoFactorWithdrawalService } from "../services/twoFactorWithdrawalService";
 
 const paymentLinkModel = new PaymentLinkModel();
 const transactionModel = new TransactionModel();
@@ -105,6 +106,33 @@ export async function createPaymentLinkHandler(
     const merchantId = (req as any).user?.id || body.merchantId;
     if (!merchantId) {
       return res.status(401).json({ error: "Merchant ID not authenticated" });
+    }
+
+    const twoFactorToken =
+      typeof req.body.twoFactorToken === "string"
+        ? req.body.twoFactorToken
+        : req.get("x-2fa-token");
+    const backupCode =
+      typeof req.body.backupCode === "string" ? req.body.backupCode : undefined;
+
+    if (!twoFactorToken && !backupCode) {
+      return res.status(401).json({
+        code: "TWO_FACTOR_REQUIRED",
+        error: "Provide a TOTP token or backup code to create a payment link",
+      });
+    }
+
+    const verificationResult =
+      await twoFactorWithdrawalService.verifyHighRiskOperation2FA({
+        userId: merchantId,
+        token: twoFactorToken,
+        backupCode,
+      });
+    if (!verificationResult.success) {
+      return res.status(401).json({
+        code: "TWO_FACTOR_INVALID",
+        error: verificationResult.error || "Invalid 2FA token or backup code",
+      });
     }
 
     // Generate unique random token

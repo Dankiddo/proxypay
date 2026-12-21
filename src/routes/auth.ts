@@ -288,6 +288,9 @@ authRoutes.post(
         ipAddress: req.ip,
         userAgent: req.get("user-agent"),
       });
+      if (deviceCheck.isNewDevice && user.email) {
+        void emailService.sendNewDeviceLoginAlert(user.email);
+      }
 
       res.json({
         token,

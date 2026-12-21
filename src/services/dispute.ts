@@ -333,6 +333,15 @@ export class DisputeService {
       throw new Error(`Cannot resolve a ${dispute.status} dispute`);
     }
 
+    if (action === "reverse") {
+      const transaction = await this.transactionModel.findById(
+        dispute.transactionId,
+      );
+      if (transaction?.status === TransactionStatus.Reversed) {
+        throw new Error("Cannot reverse a reversal");
+      }
+    }
+
     const nextDisputeStatus: DisputeStatus =
       action === "reverse" ? "reversed" : "upheld";
     const trimmedResolution = resolution.trim();
