@@ -24,3 +24,6 @@ ProxyPay is a service that bridges Mobile Money (like MTN, Vodafone, etc.) with
 
 <!-- handsoff-issue-1046 -->
 - #1046: No timeout on webhook delivery requests
+
+<!-- handsoff-issue-1012 -->
+- #1012: Status state machine allows invalid transitions

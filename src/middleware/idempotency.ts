@@ -31,7 +31,9 @@ interface IdempotencyRow {
 function hashRequest(req: Request): string {
   return crypto
     .createHash("sha256")
-    .update(`${req.method}:${req.originalUrl}:${JSON.stringify(req.body ?? {})}`)
+    .update(
+      `${req.method}:${req.originalUrl}:${req.user?.id}:${JSON.stringify(req.body ?? {})}`,
+    )
     .digest("hex");
 }
 
