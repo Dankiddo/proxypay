@@ -3,6 +3,11 @@ import { randomUUID } from "crypto";
 import { redisClient } from "../../../config/redis";
 import logger from "../../../utils/logger";
 import { maskPII } from "../../../utils/masking";
+import { retryWithProviderBackoff } from "../../../utils/providerRetry";
+import {
+  markProviderDegraded,
+  markProviderHealthy,
+} from "./healthCheck";
 
 /**
  * Access tokens are cached for slightly less than MTN's 3600s validity window
@@ -40,6 +45,8 @@ export class MTNProvider {
   private cachedTokenExpiresAt = 0;
   /** In-flight token fetch shared by concurrent callers of this instance. */
   private tokenFetchInFlight: Promise<string> | null = null;
+  /** Issue #1052 — retry budget for transient MTN API failures. */
+  private maxAttempts: number;
 
   constructor() {
     this.apiKey = process.env.MTN_API_KEY || "";
@@ -59,6 +66,26 @@ export class MTNProvider {
       (this.environment === "sandbox"
         ? "https://sandbox.momodeveloper.mtn.com"
         : "https://momodeveloper.mtn.com");
+    const configuredAttempts = Number(process.env.MTN_REQUEST_MAX_ATTEMPTS ?? 3);
+    this.maxAttempts = Number.isFinite(configuredAttempts) && configuredAttempts > 0
+      ? Math.floor(configuredAttempts)
+      : 3;
+  }
+
+  /**
+   * Issue #1052 — runs a provider request through the central retry utility.
+   * Transient failures (5xx, timeouts, connection resets) are retried with
+   * exponential backoff; permanent failures (4xx bad request / auth) fail
+   * immediately per the classification in utils/providerRetry (#1053).
+   * Callers must hoist idempotency references (externalId) outside the
+   * retried closure so a retry cannot create a duplicate payment.
+   */
+  private async withProviderRetry<T>(
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    return retryWithProviderBackoff(operation, {
+      maxAttempts: this.maxAttempts,
+    });
   }
 
   private get tokenCacheKey(): string {
@@ -286,14 +313,16 @@ export class MTNProvider {
     const startTime = Date.now();
 
     try {
-      const response = await axios.post(
+      const externalId = randomUUID();
+      const response = await this.withProviderRetry(() =>
+        axios.post(
         `${this.baseUrl}/collection/v1_0/requesttopay`,
         {
           amount,
           // Merchant-requested currency when provided; EUR remains the
           // backward-compatible default (Issue #1049).
           currency: currency || "EUR",
-          externalId: randomUUID(),
+          externalId,
           payer: { partyIdType: "MSISDN", partyId: phoneNumber },
           payerMessage: "Payment for Stellar deposit",
           payeeNote: "Deposit",
@@ -304,6 +333,7 @@ export class MTNProvider {
             "X-Target-Environment": this.environment,
           },
         },
+        ),
       );
 
       const duration = Date.now() - startTime;
@@ -311,6 +341,7 @@ export class MTNProvider {
         maskPII({ duration, status: response.status }),
         "MTN: Payment request successful",
       );
+      void markProviderHealthy("mtn");
 
       return {
         success: true,
@@ -326,6 +357,12 @@ export class MTNProvider {
           response: error.response?.data,
         }),
         "MTN: Payment request failed",
+      );
+      // Issue #1055 — immediate failover: mark MTN degraded for routing
+      // right away instead of waiting for the next scheduled health check.
+      void markProviderDegraded(
+        "mtn",
+        error?.message ?? "MTN payment request failed",
       );
       return {
         success: false,
@@ -345,7 +382,8 @@ export class MTNProvider {
       const payoutReference = `PAYOUT-${randomUUID()}`;
 
       // MTN disbursement single payout API endpoint
-      const response = await axios.post(
+      const response = await this.withProviderRetry(() =>
+        axios.post(
         `${this.baseUrl}/disbursement/v1_0/transfer`,
         {
           amount,
@@ -366,10 +404,12 @@ export class MTNProvider {
             "Content-Type": "application/json",
           },
         },
+        ),
       );
 
       const duration = Date.now() - startTime;
       const status = String(response.data?.status ?? "").toUpperCase();
+      void markProviderHealthy("mtn");
 
       // Map provider statuses to success/failure
       // MTN disbursement responses include: PENDING, ACCEPTED, FAILED, etc.
@@ -418,6 +458,11 @@ export class MTNProvider {
           response: error.response?.data,
         }),
         "MTN: Payout request failed",
+      );
+      // Issue #1055 — immediate failover on payout failure.
+      void markProviderDegraded(
+        "mtn",
+        error?.message ?? "MTN payout request failed",
       );
 
       return {
@@ -473,7 +518,8 @@ export class MTNProvider {
       const batchReference = `BATCH-${randomUUID()}`;
 
       // MTN disbursement batch API endpoint
-      const response = await axios.post(
+      const response = await this.withProviderRetry(() =>
+        axios.post(
         `${this.baseUrl}/disbursement/v2_0/batch-payout`,
         {
           batchReference,
@@ -495,9 +541,11 @@ export class MTNProvider {
             "Content-Type": "application/json",
           },
         },
+        ),
       );
 
       const duration = Date.now() - startTime;
+      void markProviderHealthy("mtn");
 
       // Process partial success response
       const responseItems = response.data?.items ?? [];
@@ -563,6 +611,11 @@ export class MTNProvider {
           itemCount: items.length,
         }),
         "MTN: Batch payout failed",
+      );
+      // Issue #1055 — immediate failover on batch payout failure.
+      void markProviderDegraded(
+        "mtn",
+        errorMessage,
       );
 
       return {

@@ -1,8 +1,13 @@
 /**
- * #358 – Provider Health Check Aggregation Service
+ * Provider Health Check Aggregation Service
  *
  * Aggregates per-provider health statuses into an overall system health score
  * using weighted scoring, provides caching, and exposes Prometheus metrics.
+ *
+ * Issue #1055 — the aggregation cache TTL is short (default 30s, configurable
+ * via PROVIDER_HEALTH_AGGREGATION_CACHE_TTL_SECONDS) so an outage is visible
+ * to routing well inside a minute; immediate failover is applied on request
+ * failure via markProviderDegraded() in the mobile money health check module.
  */
 
 import { pool } from "../config/database";
@@ -153,7 +158,11 @@ function scoreToStatus(score: number): HealthStatus {
 // ─── Cache ────────────────────────────────────────────────────────────────────
 
 const AGGREGATION_CACHE_KEY = "provider_health:system_aggregation";
-const AGGREGATION_CACHE_TTL = 30; // seconds
+// Issue #1055 — keep the aggregation cache short (default 30 seconds) so a
+// provider outage is reflected in routing within one aggregation window.
+const AGGREGATION_CACHE_TTL = Number(
+  process.env.PROVIDER_HEALTH_AGGREGATION_CACHE_TTL_SECONDS ?? 30,
+);
 
 async function cachedAggregationGet(): Promise<SystemHealthAggregation | null> {
   try {

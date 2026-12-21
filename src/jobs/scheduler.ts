@@ -133,9 +133,11 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "provider-health-check",
-    timeoutMs: 240000,
-    // Every 5 minutes - polls provider APIs for uptime and alerts on outages
-    schedule: process.env.PROVIDER_HEALTH_CHECK_CRON || "*/5 * * * *",
+    timeoutMs: 25000,
+    // Every 30 seconds (Issue #1055) — a 5 minute polling interval let provider
+    // outages route payments to a down provider for up to 5 minutes before
+    // failover occurred. Immediate failover is also applied on request failure.
+    schedule: process.env.PROVIDER_HEALTH_CHECK_CRON || "*/30 * * * * *",
     handler: runProviderHealthCheckJob,
   },
   {

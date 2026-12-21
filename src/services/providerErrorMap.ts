@@ -1,5 +1,11 @@
 import logger from "../utils/logger";
 import { SUPPORTED_LOCALES } from "../utils/i18n";
+import {
+  classifyHttpStatus,
+  classifyProviderError,
+  extractHttpStatus,
+  type ProviderErrorClass,
+} from "../utils/providerRetry";
 
 export type ProviderName = "mtn" | "airtel" | "orange" | "generic";
 
@@ -137,6 +143,32 @@ const LOCALIZED_MESSAGES: Record<string, Record<string, { message: string; recov
 };
 
 const FALLBACK_LOCALE = "en";
+
+// ─── Error classification (Issue #1053) ────────────────────────────────────────
+
+/**
+ * Classification of a provider failure: "transient" errors (5xx, timeouts,
+ * connection resets, 408/429) may be retried with backoff; "permanent" errors
+ * (other 4xx — bad request, auth failure, insufficient funds) must fail
+ * immediately because an identical retry would fail identically.
+ */
+export interface ClassifiedProviderError {
+  errorClass: ProviderErrorClass;
+  retryable: boolean;
+  httpStatus: number | null;
+  mappedCode: string;
+}
+
+export { classifyHttpStatus, classifyProviderError };
+
+/** True when the mapped provider error code is marked retryable. */
+export function isRetryableMappedCode(
+  provider: ProviderName,
+  providerErrorCode: string,
+): boolean {
+  const mapping = providerErrorMapService.mapError(provider, providerErrorCode);
+  return Boolean(mapping?.isRetryable);
+}
 
 function normalizeLocale(locale: string): string {
   if (!locale) {
@@ -290,6 +322,58 @@ export class ProviderErrorMapService {
     }
 
     return gaps;
+  }
+
+  /**
+   * Classifies a raw provider request error (#1053). Combines the HTTP-level
+   * rule (4xx permanent except 408/429, 5xx transient) with the mapped
+   * provider error code so known permanent failures (auth, insufficient
+   * funds) are never retried while transient ones are retried with backoff.
+   */
+  classifyRequestError(
+    provider: ProviderName,
+    error: unknown,
+    providerErrorCode?: string,
+  ): ClassifiedProviderError {
+    const httpStatus = extractHttpStatus(error);
+    const transportClass = classifyProviderError(error);
+
+    let mappedCode = "PROVIDER_ERROR";
+    let mappedRetryable = transportClass === "transient";
+
+    if (providerErrorCode) {
+      const mapping = this.mapError(provider, providerErrorCode);
+      if (mapping) {
+        mappedCode = mapping.mappedCode;
+        mappedRetryable = mapping.isRetryable;
+      }
+    } else {
+      const statusText = httpStatus !== null ? String(httpStatus) : undefined;
+      if (statusText) {
+        const mapping = this.mapError(provider, statusText);
+        if (mapping && mapping.mappedCode !== "PROVIDER_ERROR") {
+          mappedCode = mapping.mappedCode;
+          mappedRetryable = mapping.isRetryable;
+        }
+      }
+    }
+
+    // A permanent transport-level answer always wins: retrying a 4xx only
+    // produces the same failure.
+    const errorClass: ProviderErrorClass =
+      transportClass === "permanent" ? "permanent" : mappedRetryable ? "transient" : "permanent";
+
+    return {
+      errorClass,
+      retryable: errorClass === "transient",
+      httpStatus,
+      mappedCode,
+    };
+  }
+
+  /** True when the provider request error may be retried with backoff. */
+  isProviderErrorRetryable(provider: ProviderName, error: unknown): boolean {
+    return this.classifyRequestError(provider, error).retryable;
   }
 
   getErrorDocumentation(provider: ProviderName): ProviderErrorMapping[] {

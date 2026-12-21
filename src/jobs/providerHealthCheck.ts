@@ -5,6 +5,7 @@ import {
 import { checkAndResetCircuitBreaker } from "../utils/circuitBreaker";
 import { createPagerDutyService } from "../services/pagerDutyService";
 import { getSystemHealthAggregation } from "../services/providerHealthAggregationService";
+import logger from "../utils/logger";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -157,11 +158,11 @@ function log(
     ...meta,
   });
   if (level === "error") {
-    console.error(line);
+    logger.error(line);
   } else if (level === "warn") {
-    console.warn(line);
+    logger.warn(line);
   } else {
-    console.log(line);
+    logger.info(line);
   }
 }
 
@@ -203,11 +204,12 @@ async function tryResetCircuitBreakers(provider: ProviderName): Promise<void> {
 export async function runProviderHealthCheckJob(): Promise<void> {
   log("info", "Provider watchdog starting");
 
-  // Bypass the 5-minute Redis cache so the watchdog always gets a fresh read.
-  // We pass an empty providers list override to force a live ping.
+  // Force a live ping on every run: the watchdog must not be served a cached
+  // verdict (Issue #1055 — outage detection within seconds, not minutes).
   const healthResult = await checkMobileMoneyHealth(
     undefined, // use DEFAULT_PROVIDERS
     fetch,
+    true, // forceRefresh — bypass the health cache
   );
 
   const providers = Object.entries(healthResult.providers) as [

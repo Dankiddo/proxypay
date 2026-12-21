@@ -118,3 +118,9 @@ src/services/mobilemoney/providers/orange.js
 sbom/
 scratch/
 .security/sbom-exceptions.local.json
+
+# Local agent/tool scratch dirs
+.kilo/
+
+# Local generated CLI/SDK stubs not part of the source tree
+cli/dist/
