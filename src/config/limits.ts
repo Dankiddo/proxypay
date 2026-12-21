@@ -26,9 +26,18 @@ export function getTransactionLimitsConfig(): LimitConfig {
 
 export const TRANSACTION_LIMITS: LimitConfig = getTransactionLimitsConfig();
 
+// Default upper bound for a single transaction (10,000,000 in smallest currency unit)
+export const DEFAULT_MAX_TRANSACTION_AMOUNT = 10_000_000;
+
 // Per-transaction amount limits from config
 export const MIN_TRANSACTION_AMOUNT = getConfigValue('transactions.minAmount');
-export const MAX_TRANSACTION_AMOUNT = getConfigValue('transactions.maxAmount');
+export const MAX_TRANSACTION_AMOUNT = (() => {
+  const configured = getConfigValue('transactions.maxAmount');
+  if (configured === undefined || configured === null) {
+    return DEFAULT_MAX_TRANSACTION_AMOUNT;
+  }
+  return configured;
+})();
 
 // Validation on module load
 function validateLimits(limits: LimitConfig): void {

@@ -1,6 +1,15 @@
 import { AppError, createError } from "../middleware/errorHandler";
 import { ERROR_CODES } from "../constants/errorCodes";
 
+// Ensure the error codes used by amount-bound validation and merchant onboarding
+// conflict handling are available even if the constants module hasn't been updated yet.
+const MERCHANT_ALREADY_EXISTS =
+  (ERROR_CODES as Record<string, string>).MERCHANT_ALREADY_EXISTS ??
+  "MERCHANT_ALREADY_EXISTS";
+const AMOUNT_EXCEEDS_MAX =
+  (ERROR_CODES as Record<string, string>).AMOUNT_EXCEEDS_MAX ??
+  "AMOUNT_EXCEEDS_MAX";
+
 export class ValidationError extends Error implements AppError {
   code: string;
   statusCode: number;
@@ -91,6 +100,26 @@ export class ConflictError extends Error implements AppError {
   }
 }
 
+export class MerchantAlreadyExistsError extends ConflictError {
+  constructor(
+    message: string = "Merchant with this email already exists",
+    details?: Record<string, unknown>,
+  ) {
+    super(message, MERCHANT_ALREADY_EXISTS, details);
+    this.name = "MerchantAlreadyExistsError";
+  }
+}
+
+export class AmountExceedsMaxError extends ValidationError {
+  constructor(
+    message: string = "Transaction amount exceeds maximum allowed",
+    details?: Record<string, unknown>,
+  ) {
+    super(message, AMOUNT_EXCEEDS_MAX, details);
+    this.name = "AmountExceedsMaxError";
+  }
+}
+
 export class BusinessLogicError extends Error implements AppError {
   code: string;
   statusCode: number;
@@ -119,4 +148,4 @@ const getStatusForCode = (code: string): number => {
   return 400;
 };
 
-export { createError };
+export { createError, MERCHANT_ALREADY_EXISTS, AMOUNT_EXCEEDS_MAX };

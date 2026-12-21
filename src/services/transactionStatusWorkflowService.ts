@@ -1,6 +1,7 @@
 import logger from "../utils/logger";
 import { pool } from "../config/database";
 import { TransactionStatus } from "../models/transaction";
+import { lockManager } from "../utils/lockManager";
 
 export type DetailedStatus =
   | "INITIATED"
@@ -133,33 +134,88 @@ export class TransactionStatusWorkflowService {
     updatedBy: string = "system",
     reason?: string
   ): Promise<StatusHistoryEntry> {
+    // Validate the requested transition before acquiring the lock.
     if (!this.isValidTransition(current, next)) {
       const msg = `Invalid state transition from ${current} to ${next} for transaction ${txId}`;
       logger.error(`[StatusWorkflow] ${msg}`);
       throw new Error(msg);
     }
 
-    const explanation = TransactionStatusWorkflowService.EXPLANATIONS[next];
+    const lockKey = `transaction-status:${txId}`;
+    const lockTtlMs = 5000;
 
-    const { rows } = await pool.query<{ created_at: Date }>(
-      `INSERT INTO transaction_status_history
-         (transaction_id, from_status, to_status, reason, explanation, updated_by)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING created_at`,
-      [txId, current, next, reason ?? null, explanation, updatedBy],
-    );
+    return lockManager.withLock(lockKey, async () => {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
 
-    const entry: StatusHistoryEntry = {
-      fromStatus: current,
-      toStatus: next,
-      reason,
-      explanation,
-      updatedBy,
-      timestamp: rows[0]?.created_at ? new Date(rows[0].created_at) : new Date(),
-    };
+        // Re-read the current status inside the lock to detect concurrent updates.
+        const { rows: currentRows } = await client.query<{ status: string | null }>(
+          `SELECT status FROM transactions WHERE id = $1 FOR UPDATE`,
+          [txId],
+        );
 
-    logger.info(`[StatusWorkflow] Transaction ${txId} transitioned: ${current} -> ${next} (${explanation})`);
-    return entry;
+        if (currentRows.length === 0) {
+          throw new Error(`Transaction ${txId} not found`);
+        }
+
+        const persistedStatus = currentRows[0].status as DetailedStatus | null;
+        if (persistedStatus && persistedStatus !== current) {
+          const conflictMsg =
+            `Status conflict for transaction ${txId}: expected ${current}, found ${persistedStatus}`;
+          logger.warn(`[StatusWorkflow] ${conflictMsg}`);
+          throw new Error(conflictMsg);
+        }
+
+        // Compare-and-set the status; zero affected rows means another request won the race.
+        const updateResult = await client.query(
+          `UPDATE transactions
+              SET status = $1, updated_at = NOW()
+            WHERE id = $2 AND status IS NOT DISTINCT FROM $3`,
+          [next, txId, current],
+        );
+
+        if (updateResult.rowCount === 0) {
+          const conflictMsg =
+            `Status conflict for transaction ${txId}: transition ${current} -> ${next} lost the race`;
+          logger.warn(`[StatusWorkflow] ${conflictMsg}`);
+          throw new Error(conflictMsg);
+        }
+
+        const explanation = TransactionStatusWorkflowService.EXPLANATIONS[next];
+
+        const { rows } = await client.query<{ created_at: Date }>(
+          `INSERT INTO transaction_status_history
+             (transaction_id, from_status, to_status, reason, explanation, updated_by)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING created_at`,
+          [txId, current, next, reason ?? null, explanation, updatedBy],
+        );
+
+        await client.query("COMMIT");
+
+        const entry: StatusHistoryEntry = {
+          fromStatus: current,
+          toStatus: next,
+          reason,
+          explanation,
+          updatedBy,
+          timestamp: rows[0]?.created_at ? new Date(rows[0].created_at) : new Date(),
+        };
+
+        logger.info(`[StatusWorkflow] Transaction ${txId} transitioned: ${current} -> ${next} (${explanation})`);
+        return entry;
+      } catch (err) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackErr) {
+          logger.error(`[StatusWorkflow] Rollback failed for transaction ${txId}: ${rollbackErr}`);
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
+    }, lockTtlMs);
   }
 
   /**

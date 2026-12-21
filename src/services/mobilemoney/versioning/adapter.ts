@@ -15,6 +15,78 @@ import {
 import logger from "../../../utils/logger";
 
 /**
+ * Safe fallback defaults used when a provider response is missing fields
+ * or arrives with an unrecognized schema. Callers always receive a
+ * consistent shape instead of silently incomplete data.
+ */
+const RESPONSE_FALLBACK_DEFAULTS = {
+  transactionId: null as string | null,
+  externalId: null as string | null,
+  status: "unknown",
+  amount: 0,
+  currency: "XAF",
+  timestamp: null as string | null,
+  errorMessage: null as string | null,
+} as const;
+
+/**
+ * Known response schema signatures per version. Used to detect the
+ * version/schema of an incoming provider payload before transforming.
+ */
+const KNOWN_RESPONSE_FIELDS: Record<ProviderApiVersion, string[]> = {
+  [ProviderApiVersion.V1]: [
+    "transaction_id",
+    "external_id",
+    "status",
+    "amount",
+    "currency",
+    "timestamp",
+    "error_message",
+  ],
+  [ProviderApiVersion.V2]: [
+    "transactionId",
+    "externalId",
+    "status",
+    "amount",
+    "currency",
+    "timestamp",
+    "errorMessage",
+  ],
+};
+
+/**
+ * Required fields that must be present for a response to be considered
+ * complete for a given version.
+ */
+const REQUIRED_RESPONSE_FIELDS: Record<ProviderApiVersion, string[]> = {
+  [ProviderApiVersion.V1]: ["transaction_id", "status", "amount"],
+  [ProviderApiVersion.V2]: ["transactionId", "status", "amount"],
+};
+
+/**
+ * Shape summary of a payload for structured error logging.
+ */
+interface PayloadShape {
+  type: string;
+  keys?: string[];
+  keyCount?: number;
+}
+
+function describePayloadShape(payload: unknown): PayloadShape {
+  if (payload === null) {
+    return { type: "null" };
+  }
+  if (Array.isArray(payload)) {
+    return { type: "array", keyCount: payload.length };
+  }
+  if (typeof payload === "object") {
+    const keys = Object.keys(payload as Record<string, unknown>);
+    return { type: "object", keys, keyCount: keys.length };
+  }
+  return { type: typeof payload };
+}
+
+/**
  * Compatibility adapter for transforming between API versions
  */
 export class CompatibilityAdapter {
@@ -93,7 +165,87 @@ export class CompatibilityAdapter {
   }
 
   /**
-   * Transform response from target version back to source version format
+   * Detect the API version/schema of an incoming provider response payload.
+   * Returns null when the schema is unrecognized.
+   */
+  detectResponseVersion(response: unknown): ProviderApiVersion | null {
+    if (typeof response !== "object" || response === null || Array.isArray(response)) {
+      return null;
+    }
+
+    const payload = response as Record<string, unknown>;
+    const keys = Object.keys(payload);
+
+    // Explicit version marker takes precedence if present
+    const explicitVersion = payload.apiVersion ?? payload.api_version ?? payload.version;
+    if (typeof explicitVersion === "string") {
+      const normalized = explicitVersion.toLowerCase();
+      if (normalized === "v1" || normalized === "1" || normalized === "1.0") {
+        return ProviderApiVersion.V1;
+      }
+      if (normalized === "v2" || normalized === "2" || normalized === "2.0") {
+        return ProviderApiVersion.V2;
+      }
+      return null;
+    }
+
+    // Otherwise infer from field naming conventions
+    const v1Matches = KNOWN_RESPONSE_FIELDS[ProviderApiVersion.V1].filter((f) =>
+      keys.includes(f)
+    ).length;
+    const v2Matches = KNOWN_RESPONSE_FIELDS[ProviderApiVersion.V2].filter((f) =>
+      keys.includes(f)
+    ).length;
+
+    if (v1Matches === 0 && v2Matches === 0) {
+      return null;
+    }
+    return v2Matches > v1Matches ? ProviderApiVersion.V2 : ProviderApiVersion.V1;
+  }
+
+  /**
+   * Emit a structured ops alert for an unrecognized or incomplete provider
+   * response so operations can be notified of provider API drift.
+   */
+  private alertOps(
+    reason: "unrecognized_version" | "missing_required_fields" | "invalid_payload",
+    expectedVersion: ProviderApiVersion,
+    response: unknown,
+    missingFields?: string[]
+  ): void {
+    const alert = {
+      event: "provider_api_version_mismatch",
+      reason,
+      expectedVersion,
+      receivedVersion: this.detectResponseVersion(response),
+      payloadShape: describePayloadShape(response),
+      missingFields: missingFields ?? [],
+      timestamp: new Date().toISOString(),
+    };
+
+    logger.error(
+      `Provider API version mismatch (${reason}): expected ${expectedVersion}, ` +
+        `received ${alert.receivedVersion ?? "unknown"} ` +
+        `(payload shape: ${JSON.stringify(alert.payloadShape)})`,
+      alert
+    );
+
+    // Emit a metric/alert hook if a tracer is available on the logger.
+    const tracer = (logger as unknown as { tracer?: { recordEvent?: Function } }).tracer;
+    if (tracer && typeof tracer.recordEvent === "function") {
+      try {
+        tracer.recordEvent("provider_api_version_mismatch", alert);
+      } catch {
+        // Never let alerting failures break response handling
+      }
+    }
+  }
+
+  /**
+   * Transform response from target version back to source version format.
+   * Detects the provider response schema first; on unknown versions or
+   * missing required fields it logs a structured error, alerts ops, and
+   * degrades gracefully by mapping available fields with safe defaults.
    */
   transformResponse(
     response: unknown,
@@ -104,25 +256,133 @@ export class CompatibilityAdapter {
       return response;
     }
 
+    // Validate payload is an object before attempting detection/transform
+    if (typeof response !== "object" || response === null || Array.isArray(response)) {
+      this.alertOps("invalid_payload", targetVersion, response);
+      return this.buildFallbackResponse(sourceVersion);
+    }
+
+    const detectedVersion = this.detectResponseVersion(response);
+    if (detectedVersion === null) {
+      this.alertOps("unrecognized_version", targetVersion, response);
+      // Degrade gracefully: map whatever fields are available
+      return this.degradeResponse(response, sourceVersion);
+    }
+
+    if (detectedVersion !== targetVersion) {
+      this.alertOps("unrecognized_version", targetVersion, response);
+    }
+
+    const requiredFields = REQUIRED_RESPONSE_FIELDS[detectedVersion];
+    const payload = response as Record<string, unknown>;
+    const missingFields = requiredFields.filter(
+      (field) => payload[field] === undefined || payload[field] === null
+    );
+    if (missingFields.length > 0) {
+      this.alertOps("missing_required_fields", targetVersion, response, missingFields);
+    }
+
     const key = `${sourceVersion}_to_${targetVersion}`;
     const mapping = this.mappings.get(key);
 
     if (!mapping) {
       logger.warn(
-        `No mapping found for ${sourceVersion} -> ${targetVersion}, returning response as-is`
+        `No mapping found for ${sourceVersion} -> ${targetVersion}, degrading response with fallback fields`
       );
-      return response;
+      return this.degradeResponse(response, sourceVersion);
     }
 
     try {
       return mapping.responseMapper(response);
     } catch (error) {
       logger.error(
-        `Error transforming response from ${targetVersion} to ${sourceVersion}:`,
+        `Error transforming response from ${targetVersion} to ${sourceVersion}, degrading with fallback fields:`,
         error
       );
-      throw error;
+      this.alertOps("invalid_payload", targetVersion, response);
+      return this.degradeResponse(response, sourceVersion);
     }
+  }
+
+  /**
+   * Build a fully-defaulted response shape for the given target version.
+   */
+  private buildFallbackResponse(targetVersion: ProviderApiVersion): unknown {
+    if (targetVersion === ProviderApiVersion.V1) {
+      return {
+        transaction_id: RESPONSE_FALLBACK_DEFAULTS.transactionId,
+        external_id: RESPONSE_FALLBACK_DEFAULTS.externalId,
+        status: RESPONSE_FALLBACK_DEFAULTS.status,
+        amount: RESPONSE_FALLBACK_DEFAULTS.amount,
+        currency: RESPONSE_FALLBACK_DEFAULTS.currency,
+        timestamp: RESPONSE_FALLBACK_DEFAULTS.timestamp,
+        error_message: RESPONSE_FALLBACK_DEFAULTS.errorMessage,
+      };
+    }
+    return {
+      transactionId: RESPONSE_FALLBACK_DEFAULTS.transactionId,
+      externalId: RESPONSE_FALLBACK_DEFAULTS.externalId,
+      status: RESPONSE_FALLBACK_DEFAULTS.status,
+      amount: RESPONSE_FALLBACK_DEFAULTS.amount,
+      currency: RESPONSE_FALLBACK_DEFAULTS.currency,
+      timestamp: RESPONSE_FALLBACK_DEFAULTS.timestamp,
+      errorMessage: RESPONSE_FALLBACK_DEFAULTS.errorMessage,
+    };
+  }
+
+  /**
+   * Gracefully degrade an unrecognized response by mapping any available
+   * fields (in either naming convention) and filling the rest with defaults.
+   */
+  private degradeResponse(
+    response: unknown,
+    targetVersion: ProviderApiVersion
+  ): unknown {
+    if (typeof response !== "object" || response === null || Array.isArray(response)) {
+      return this.buildFallbackResponse(targetVersion);
+    }
+
+    const payload = response as Record<string, unknown>;
+    const pick = (...candidates: string[]): unknown => {
+      for (const candidate of candidates) {
+        if (payload[candidate] !== undefined && payload[candidate] !== null) {
+          return payload[candidate];
+        }
+      }
+      return undefined;
+    };
+
+    const transactionId =
+      pick("transactionId", "transaction_id") ?? RESPONSE_FALLBACK_DEFAULTS.transactionId;
+    const externalId =
+      pick("externalId", "external_id") ?? RESPONSE_FALLBACK_DEFAULTS.externalId;
+    const status = pick("status") ?? RESPONSE_FALLBACK_DEFAULTS.status;
+    const amount = pick("amount") ?? RESPONSE_FALLBACK_DEFAULTS.amount;
+    const currency = pick("currency") ?? RESPONSE_FALLBACK_DEFAULTS.currency;
+    const timestamp = pick("timestamp") ?? RESPONSE_FALLBACK_DEFAULTS.timestamp;
+    const errorMessage =
+      pick("errorMessage", "error_message") ?? RESPONSE_FALLBACK_DEFAULTS.errorMessage;
+
+    if (targetVersion === ProviderApiVersion.V1) {
+      return {
+        transaction_id: transactionId,
+        external_id: externalId,
+        status,
+        amount,
+        currency,
+        timestamp,
+        error_message: errorMessage,
+      };
+    }
+    return {
+      transactionId,
+      externalId,
+      status,
+      amount,
+      currency,
+      timestamp,
+      errorMessage,
+    };
   }
 
   /**
@@ -186,24 +446,25 @@ export class CompatibilityAdapter {
   }
 
   /**
-   * Map V2 response back to V1 format
+   * Map V2 response back to V1 format.
+   * Validates input and fills missing fields with safe defaults.
    */
   private mapResponseV2ToV1(response: unknown): unknown {
-    if (typeof response !== "object" || response === null) {
-      return response;
+    if (typeof response !== "object" || response === null || Array.isArray(response)) {
+      return this.buildFallbackResponse(ProviderApiVersion.V1);
     }
 
     const v2Res = response as Record<string, unknown>;
 
     // V2 uses camelCase, V1 uses snake_case
     return {
-      transaction_id: v2Res.transactionId,
-      external_id: v2Res.externalId,
-      status: v2Res.status,
-      amount: v2Res.amount,
-      currency: v2Res.currency,
-      timestamp: v2Res.timestamp,
-      error_message: v2Res.errorMessage,
+      transaction_id: v2Res.transactionId ?? RESPONSE_FALLBACK_DEFAULTS.transactionId,
+      external_id: v2Res.externalId ?? RESPONSE_FALLBACK_DEFAULTS.externalId,
+      status: v2Res.status ?? RESPONSE_FALLBACK_DEFAULTS.status,
+      amount: v2Res.amount ?? RESPONSE_FALLBACK_DEFAULTS.amount,
+      currency: v2Res.currency ?? RESPONSE_FALLBACK_DEFAULTS.currency,
+      timestamp: v2Res.timestamp ?? RESPONSE_FALLBACK_DEFAULTS.timestamp,
+      error_message: v2Res.errorMessage ?? RESPONSE_FALLBACK_DEFAULTS.errorMessage,
     };
   }
 
@@ -230,24 +491,25 @@ export class CompatibilityAdapter {
   }
 
   /**
-   * Map V1 response back to V2 format
+   * Map V1 response back to V2 format.
+   * Validates input and fills missing fields with safe defaults.
    */
   private mapResponseV1ToV2(response: unknown): unknown {
-    if (typeof response !== "object" || response === null) {
-      return response;
+    if (typeof response !== "object" || response === null || Array.isArray(response)) {
+      return this.buildFallbackResponse(ProviderApiVersion.V2);
     }
 
     const v1Res = response as Record<string, unknown>;
 
     // V1 uses snake_case, V2 uses camelCase
     return {
-      transactionId: v1Res.transaction_id,
-      externalId: v1Res.external_id,
-      status: v1Res.status,
-      amount: v1Res.amount,
-      currency: v1Res.currency,
-      timestamp: v1Res.timestamp,
-      errorMessage: v1Res.error_message,
+      transactionId: v1Res.transaction_id ?? RESPONSE_FALLBACK_DEFAULTS.transactionId,
+      externalId: v1Res.external_id ?? RESPONSE_FALLBACK_DEFAULTS.externalId,
+      status: v1Res.status ?? RESPONSE_FALLBACK_DEFAULTS.status,
+      amount: v1Res.amount ?? RESPONSE_FALLBACK_DEFAULTS.amount,
+      currency: v1Res.currency ?? RESPONSE_FALLBACK_DEFAULTS.currency,
+      timestamp: v1Res.timestamp ?? RESPONSE_FALLBACK_DEFAULTS.timestamp,
+      errorMessage: v1Res.error_message ?? RESPONSE_FALLBACK_DEFAULTS.errorMessage,
     };
   }
 }

@@ -49,8 +49,45 @@ export const DEFAULT_PROVIDER_LIMITS: ProviderLimitsConfig = {
   [MobileMoneyProvider.ORANGE]: { minAmount: 500, maxAmount: 750000, dailyLimit: 750000 },
 };
 
+/**
+ * Supported provider API versions per provider.
+ * Used by the version adapter to detect unrecognized provider API versions
+ * so mismatches can be logged, degraded gracefully, and reported to ops.
+ */
+export const SUPPORTED_PROVIDER_API_VERSIONS: Record<MobileMoneyProvider, readonly string[]> = {
+  [MobileMoneyProvider.MTN]: ["v1", "v2"],
+  [MobileMoneyProvider.AIRTEL]: ["v1", "v2"],
+  [MobileMoneyProvider.ORANGE]: ["v1"],
+};
+
+/**
+ * Check whether a received provider API version is recognized for the given
+ * provider. Unknown providers or missing versions are treated as unrecognized.
+ */
+export function isSupportedProviderApiVersion(
+  provider: MobileMoneyProvider | string,
+  version: string | undefined | null,
+): boolean {
+  if (!version) {
+    return false;
+  }
+  const normalizedProvider = String(provider ?? "").toLowerCase() as MobileMoneyProvider;
+  const supported = SUPPORTED_PROVIDER_API_VERSIONS[normalizedProvider];
+  if (!supported) {
+    return false;
+  }
+  return supported.includes(String(version).trim().toLowerCase());
+}
+
 // PROVIDER_LIMITS is now dynamically loaded from config
 export const PROVIDER_LIMITS: ProviderLimitsConfig = getProviderLimitsConfig();
+
+export function getSupportedProviderApiVersions(
+  provider: MobileMoneyProvider | string,
+): readonly string[] {
+  const normalizedProvider = String(provider ?? "").toLowerCase() as MobileMoneyProvider;
+  return SUPPORTED_PROVIDER_API_VERSIONS[normalizedProvider] ?? [];
+}
 
 export function getProviderLimits(
   provider: MobileMoneyProvider,
@@ -165,6 +202,57 @@ export function validateDepositAmount(
     amount,
     limits,
   };
+}
+
+export type ProviderVersionMismatchAlert = {
+  provider: string;
+  receivedVersion?: string;
+  supportedVersions: readonly string[];
+  operation?: string;
+};
+
+/**
+ * Emit an ops alert when a provider returns an unrecognized API version.
+ * Logs the mismatch as an error and forwards to the tracer so ops can be
+ * notified. Never throws so callers can degrade gracefully.
+ */
+export function alertProviderVersionMismatch(
+  alert: ProviderVersionMismatchAlert,
+): void {
+  const normalizedProvider = String(alert.provider ?? "").toLowerCase();
+  const supported = SUPPORTED_PROVIDER_API_VERSIONS[normalizedProvider as MobileMoneyProvider] ?? [];
+  const message =
+    `Provider API version mismatch for ${normalizedProvider || "unknown"}: ` +
+    `received "${alert.receivedVersion ?? "unknown"}", supported [${supported.join(", ")}]` +
+    (alert.operation ? ` during ${alert.operation}` : "");
+
+  // eslint-disable-next-line no-console
+  console.error(`[provider-version-mismatch] ${message}`);
+
+  try {
+    // Lazily require to avoid circular imports at module load time.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const tracer = require("../tracer");
+    if (tracer && typeof tracer.emitProviderVersionMismatchAlert === "function") {
+      tracer.emitProviderVersionMismatchAlert({
+        provider: normalizedProvider,
+        receivedVersion: alert.receivedVersion,
+        supportedVersions: supported,
+        operation: alert.operation,
+        message,
+      });
+    } else if (tracer && typeof tracer.recordOpsAlert === "function") {
+      tracer.recordOpsAlert("provider_api_version_mismatch", {
+        provider: normalizedProvider,
+        receivedVersion: alert.receivedVersion,
+        supportedVersions: supported,
+        operation: alert.operation,
+        message,
+      });
+    }
+  } catch {
+    // Alerting must never break request handling.
+  }
 }
 
 function validateLimitsConfig(): void {

@@ -502,16 +502,53 @@ export class TransactionModel {
   /**
    * Set a transaction's status.
    *
-   * When `currentStatus` is given, the transition is validated against it and
-   * the UPDATE only applies if the row still has that status (compare-and-set
-   * in a single statement). If another worker changed the status first, a
-   * TransactionStatusConflictError is thrown instead of silently overwriting
-   * its result (last-writer-wins).
+   * Optimistic concurrency control (compare-and-set in a single statement):
+   * the UPDATE only applies if the row still has the expected status (and,
+   * when supplied, the expected version). If another worker changed the row
+   * first, a TransactionStatusConflictError is thrown instead of silently
+   * overwriting its result (last-writer-wins).
+   *
+   * When `currentStatus` is omitted, the row's current status is read first
+   * and used as the expected status, so concurrent writers can never race
+   * into an inconsistent final state even without a distributed lock.
    */
-  async updateStatus(id: string, status: TransactionStatus, userId?: string, currentStatus?: TransactionStatus) {
-    if (currentStatus) {
-      transactionStatusWorkflowService.validateBaseTransition(id, currentStatus, status);
+  async updateStatus(
+    id: string,
+    status: TransactionStatus,
+    userId?: string,
+    currentStatus?: TransactionStatus,
+    expectedVersion?: number,
+  ) {
+    let expectedStatus = currentStatus;
+
+    if (expectedStatus) {
+      transactionStatusWorkflowService.validateBaseTransition(
+        id,
+        expectedStatus,
+        status,
+      );
+    } else {
+      // No explicit expectation: snapshot the current status so the UPDATE
+      // below is still a compare-and-set and cannot clobber a concurrent
+      // transition.
+      let snapshotQ = `SELECT status FROM transactions WHERE id=$1`;
+      const snapshotParams: any[] = [id];
+      if (userId) {
+        snapshotQ += ` AND user_id=$2`;
+        snapshotParams.push(userId);
+      }
+      const snapshot = await queryWrite(snapshotQ, snapshotParams);
+      if (!snapshot.rowCount) {
+        return;
+      }
+      expectedStatus = snapshot.rows[0].status as TransactionStatus;
+      transactionStatusWorkflowService.validateBaseTransition(
+        id,
+        expectedStatus,
+        status,
+      );
     }
+
     let q = `UPDATE transactions SET status=$1, updated_at=NOW() WHERE id=$2`;
     const params: any[] = [status, id];
 
@@ -520,33 +557,34 @@ export class TransactionModel {
       q += ` AND user_id=$${params.length}`;
     }
 
-    if (currentStatus) {
-      params.push(currentStatus);
-      q += ` AND status=$${params.length}`;
+    params.push(expectedStatus);
+    q += ` AND status=$${params.length}`;
+
+    if (expectedVersion !== undefined) {
+      params.push(expectedVersion);
+      q += ` AND version=$${params.length}`;
     }
 
     q += ` RETURNING user_id, provider, reference_number, updated_at`;
 
     const res = await queryWrite(q, params);
     if (!res.rowCount) {
-      if (currentStatus) {
-        // Distinguish "not found" from "status changed underneath us". Read
-        // from the primary so replica lag can't hide the concurrent write.
-        let existsQ = `SELECT status FROM transactions WHERE id=$1`;
-        const existsParams: any[] = [id];
-        if (userId) {
-          existsQ += ` AND user_id=$2`;
-          existsParams.push(userId);
-        }
-        const existing = await queryWrite(existsQ, existsParams);
-        if (existing.rowCount) {
-          throw new TransactionStatusConflictError(
-            id,
-            currentStatus,
-            existing.rows[0].status,
-            status,
-          );
-        }
+      // Distinguish "not found" from "status changed underneath us". Read
+      // from the primary so replica lag can't hide the concurrent write.
+      let existsQ = `SELECT status FROM transactions WHERE id=$1`;
+      const existsParams: any[] = [id];
+      if (userId) {
+        existsQ += ` AND user_id=$2`;
+        existsParams.push(userId);
+      }
+      const existing = await queryWrite(existsQ, existsParams);
+      if (existing.rowCount) {
+        throw new TransactionStatusConflictError(
+          id,
+          expectedStatus,
+          existing.rows[0].status,
+          status,
+        );
       }
       return;
     }
