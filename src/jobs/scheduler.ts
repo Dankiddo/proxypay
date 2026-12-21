@@ -42,6 +42,7 @@ import { runRetentionPurgeJob } from "./retentionPurgeJob";
 import { runTravelRuleAuditReportJob } from "./travelRuleAuditReportJob";
 import { runRedisKeyExpirationMonitorJob } from "./redisKeyExpirationJob";
 import { runIdempotencyCleanupJob } from "./idempotencyCleanupJob";
+import { runNotesSearchReindexJob } from "./notesSearchReindexJob";
 import { runNotificationHealthCheckJob } from "./notificationHealthCheckJob";
 import { runComplianceExpiryAlertJob } from "./complianceExpiryAlertJob";
 import { runProviderSessionRefreshJob } from "./providerSessionRefreshJob";
@@ -226,6 +227,13 @@ const JOBS: JobConfig[] = [
     // Daily at 3:00 AM - purges expired idempotency keys in batches
     schedule: process.env.IDEMPOTENCY_CLEANUP_CRON || "0 3 * * *",
     handler: runIdempotencyCleanupJob,
+  },
+  {
+    name: "notes-search-reindex",
+    // Every 5 minutes - indexes transaction notes written without search
+    // tokens (flagged by trg_transactions_flag_stale_notes_search_tokens)
+    schedule: process.env.NOTES_SEARCH_REINDEX_CRON || "*/5 * * * *",
+    handler: async () => { await runNotesSearchReindexJob(); },
   },
   {
     name: "notification-health-check",

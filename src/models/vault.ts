@@ -1,4 +1,5 @@
 import { pool, queryRead, queryWrite } from "../config/database";
+import { encrypt } from "../utils/encryption";
 
 export interface Vault {
   id: string;
@@ -387,17 +388,21 @@ export class VaultModel {
       );
 
       // Create corresponding main transaction
-      const { TransactionModel } = await import("./transaction.js");
-      const transactionModel = new TransactionModel();
-      
+      const { notesSearchTokens } = await import("./transaction.js");
+      const notes = `Vault ${type}: ${vault.name}${description ? ` - ${description}` : ""}`;
+
       // Note: This creates a record of the vault transfer in the main transactions table
-      // The actual balance calculation will account for this when vault_id is set
+      // The actual balance calculation will account for this when vault_id is set.
+      // Notes are encrypted at rest like every other write path, and their
+      // search tokens are written in the same statement so the row is
+      // immediately findable by TransactionModel.searchByNotes().
       await client.query(
         `INSERT INTO transactions (
           reference_number, type, amount, phone_number, provider, 
-          stellar_address, status, user_id, vault_id, notes
+          stellar_address, status, user_id, vault_id, notes,
+          notes_search_tokens
         ) VALUES (
-          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
         )`,
         [
           `VAULT-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
@@ -409,7 +414,8 @@ export class VaultModel {
           "completed",
           userId,
           vaultId,
-          `Vault ${type}: ${vault.name}${description ? ` - ${description}` : ""}`,
+          encrypt(notes),
+          notesSearchTokens(notes),
         ],
       );
 
