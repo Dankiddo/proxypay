@@ -95,6 +95,18 @@ tsconfig.tsbuildinfo/**
 pact/pacts/
 pact/logs/
 
+# Autocannon load test results
+tests/load/autocannon/last_benchmark_result.json
+tests/load/autocannon/last_benchmark_result.md
+
+# Rust contract test snapshots
+contracts/escrow/test_snapshots/
+
+# Compiled JS duplicates of TypeScript mobile money providers
+src/services/mobilemoney/providers/airtel.js
+src/services/mobilemoney/providers/mtn.js
+src/services/mobilemoney/providers/orange.js
+
 # Misc editor / tool artifacts
 *.swp
 *.swo

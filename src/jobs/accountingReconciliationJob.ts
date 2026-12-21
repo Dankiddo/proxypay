@@ -20,6 +20,6 @@ export async function runAccountingReconciliationJob() {
     
     logger.info("[accounting-reconciliation-job] Daily accounting reconciliation job completed successfully");
   } catch (error) {
-    logger.error(error, "[accounting-reconciliation-job] Daily accounting reconciliation job failed");
+    logger.error({ error, stack: (error as Error).stack }, "[accounting-reconciliation-job] Daily accounting reconciliation job failed");
   }
 }
