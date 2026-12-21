@@ -17,6 +17,7 @@
  */
 
 import { env } from './env';
+import { getSecret, onSecretsRefreshed } from './secretManager';
 
 export type EnvironmentType = 'production' | 'staging' | 'development' | 'test';
 
@@ -100,12 +101,14 @@ export function loadProviderCredentials(
 ): ProviderCredentials | null {
   const requirements = ENVIRONMENT_REQUIREMENTS[environment];
   
-  // Environment variable names follow pattern: {PROVIDER}_API_KEY, {PROVIDER}_API_SECRET, etc.
+  // Secret names follow pattern: {PROVIDER}_API_KEY, {PROVIDER}_API_SECRET, etc.
+  // Values are resolved through the secret manager so rotated secrets are picked up
+  // on the next reload without a redeploy.
   const prefix = provider.toUpperCase();
-  const apiKey = process.env[`${prefix}_API_KEY`];
-  const apiSecret = process.env[`${prefix}_API_SECRET`];
-  const callbackSecret = process.env[`${prefix}_CALLBACK_SECRET`];
-  const baseUrl = process.env[`${prefix}_BASE_URL`];
+  const apiKey = getSecret(`${prefix}_API_KEY`);
+  const apiSecret = getSecret(`${prefix}_API_SECRET`);
+  const callbackSecret = getSecret(`${prefix}_CALLBACK_SECRET`);
+  const baseUrl = getSecret(`${prefix}_BASE_URL`);
 
   // Check if credentials are provided
   const hasApiKey = isValidCredential(apiKey);
@@ -229,4 +232,51 @@ export function getCredentialsSummary(
     airtel: credentials.airtel ? { loaded: true, baseUrl: credentials.airtel.baseUrl } : undefined,
     orange: credentials.orange ? { loaded: true, baseUrl: credentials.orange.baseUrl } : undefined,
   };
+}
+
+/**
+ * Cached credentials for the current environment, refreshed when the secret
+ * manager signals that secrets have been rotated.
+ */
+let cachedCredentials: LoadedCredentials | null = null;
+
+/**
+ * Return the most recently loaded credentials, loading them on first access.
+ */
+export function getCachedCredentials(
+  environment: EnvironmentType = (process.env.NODE_ENV as EnvironmentType) || 'development'
+): LoadedCredentials {
+  if (!cachedCredentials || cachedCredentials.environment !== environment) {
+    cachedCredentials = loadAllProviderCredentials(environment);
+  }
+  return cachedCredentials;
+}
+
+/**
+ * Re-run credential loading (e.g. after a secret rotation) without restarting.
+ */
+export function reloadProviderCredentials(
+  environment: EnvironmentType = (process.env.NODE_ENV as EnvironmentType) || 'development'
+): LoadedCredentials {
+  cachedCredentials = loadAllProviderCredentials(environment);
+  return cachedCredentials;
+}
+
+/**
+ * Subscribe to secret manager refresh events so rotated secrets are picked up
+ * automatically. Returns an unsubscribe function.
+ */
+export function registerCredentialReloadHook(
+  environment: EnvironmentType = (process.env.NODE_ENV as EnvironmentType) || 'development'
+): () => void {
+  return onSecretsRefreshed(() => {
+    try {
+      reloadProviderCredentials(environment);
+    } catch (error) {
+      console.error('Failed to reload provider credentials after secret refresh:', {
+        error: error instanceof Error ? error.message : String(error),
+        environment,
+      });
+    }
+  });
 }
