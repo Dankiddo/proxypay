@@ -457,6 +457,78 @@ describe("AccountingService", () => {
         }),
       );
     });
+
+    describe("retries", () => {
+      const originalOptions = AccountingService.syncRetryOptions;
+
+      beforeEach(() => {
+        AccountingService.syncRetryOptions = {
+          ...originalOptions,
+          baseDelayMs: 0,
+          maxDelayMs: 0,
+        };
+      });
+
+      afterEach(() => {
+        AccountingService.syncRetryOptions = originalOptions;
+      });
+
+      const httpError = (status: number) =>
+        Object.assign(new Error(`Request failed with status code ${status}`), {
+          response: { status },
+        });
+
+      it("retries transient provider errors with one idempotency key, then succeeds", async () => {
+        mockAxios.post
+          .mockRejectedValueOnce(httpError(503))
+          .mockRejectedValueOnce(Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }))
+          .mockResolvedValueOnce({ data: { Id: "test-journal-id" } });
+
+        const result = await accountingService.syncDailyPnL(
+          "test-connection-id",
+          "2024-01-01",
+        );
+
+        expect(result.status).toBe("completed");
+        const journalCalls = mockAxios.post.mock.calls.filter(([url]: [string]) =>
+          url.includes("/journalentry"),
+        );
+        expect(journalCalls).toHaveLength(3);
+        const requestIds = journalCalls.map(([, , config]: any[]) => config.params.requestid);
+        expect(new Set(requestIds).size).toBe(1);
+        expect(requestIds[0]).toBeTruthy();
+      });
+
+      it("does not retry permanent provider errors", async () => {
+        mockAxios.post.mockRejectedValue(httpError(400));
+
+        const result = await accountingService.syncDailyPnL(
+          "test-connection-id",
+          "2024-01-01",
+        );
+
+        expect(result.status).toBe("failed");
+        const journalCalls = mockAxios.post.mock.calls.filter(([url]: [string]) =>
+          url.includes("/journalentry"),
+        );
+        expect(journalCalls).toHaveLength(1);
+      });
+
+      it("marks the sync failed after exhausting attempts", async () => {
+        mockAxios.post.mockRejectedValue(httpError(503));
+
+        const result = await accountingService.syncDailyPnL(
+          "test-connection-id",
+          "2024-01-01",
+        );
+
+        expect(result.status).toBe("failed");
+        const journalCalls = mockAxios.post.mock.calls.filter(([url]: [string]) =>
+          url.includes("/journalentry"),
+        );
+        expect(journalCalls).toHaveLength(originalOptions.maxAttempts);
+      });
+    });
   });
 
   describe("getSyncLogs", () => {
