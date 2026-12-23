@@ -24,14 +24,19 @@ const transactionSchema = z.object({
   amount: z.number().positive({ message: "Amount must be a positive number" }),
   phoneNumber: z
     .string()
+    .max(20, "Phone number must be 20 characters or fewer")
     .regex(/^\+?\d{10,15}$/, { message: "Invalid phone number format" }),
   provider: z.enum(["MTN", "AIRTEL", "ORANGE"], {
     message: "Provider must be one of: MTN, AIRTEL, ORANGE",
   }),
   stellarAddress: z
     .string()
+    .max(100, "Stellar address must be 100 characters or fewer")
     .refine(validateStellarAddress, { message: "Invalid Stellar address format (must be valid G-address or M-address)" }),
-  userId: z.string().nonempty({ message: "userId is required" }),
+  userId: z
+    .string()
+    .max(100, "userId must be 100 characters or fewer")
+    .nonempty({ message: "userId is required" }),
 });
 
 export const validateTransaction = (

@@ -2,6 +2,7 @@ import { Pool, QueryConfig, QueryResult, QueryResultRow, PoolClient } from "pg";
 import { createHash } from "crypto";
 import { auditService } from "../services/auditlogService";
 import { isReadOnlyQuery } from "../utils/readOnlyDetector";
+import { preparedStatementCache } from "../database/preparedStatementCache";
 import {
   dbReplicaLagSeconds,
   dbReplicaReadEnabled,
@@ -285,7 +286,6 @@ export const pool = new Pool({
 });
 
 // Wrap query for slow-query logging while preserving Pool typings.
-const originalPoolQuery = pool.query.bind(pool);
 (pool as Pool & { query: (...args: any[]) => Promise<any> }).query = async (
   ...args: any[]
 ): Promise<any> => {
@@ -297,10 +297,13 @@ const originalPoolQuery = pool.query.bind(pool);
   const queryParams =
     typeof queryConfig === "string" ? values : queryConfig?.values;
 
+  // Hold a client so prepared statements can be cached per-client (#1065).
+  // The client is released (and its cached statements evicted) in `finally`.
+  let client: PoolClient | null = null;
+  let result: any;
   try {
-    const result = await (originalPoolQuery as (...callArgs: any[]) => Promise<any>)(
-      ...args,
-    );
+    client = await pool.connect();
+    result = await preparedStatementCache.exec(client, queryString, queryParams);
     const endTime = process.hrtime.bigint();
     const durationMs = Number(endTime - startTime) / 1e6;
     if (durationMs > SLOW_QUERY_THRESHOLD_MS) {
@@ -353,6 +356,11 @@ const originalPoolQuery = pool.query.bind(pool);
       });
     }
     throw error;
+  } finally {
+    if (client) {
+      preparedStatementCache.evict(client);
+      client.release();
+    }
   }
 };
 

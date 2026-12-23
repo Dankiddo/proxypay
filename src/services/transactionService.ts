@@ -126,13 +126,19 @@ export class TransactionService {
         newBalance: currentBalance.minus(totalDeduction).toNumber(),
       };
     } catch (error) {
-      await client.query("ROLLBACK");
       logger.error(
         { error, userId: payload.userId, amount: payload.amount },
         "Withdrawal failed",
       );
       throw error;
     } finally {
+      // Ensure the transaction is rolled back (if still open) and the client
+      // is always released, even if ROLLBACK itself throws (#1064).
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // Ignore rollback errors (e.g. no transaction in progress after COMMIT).
+      }
       client.release();
     }
   }

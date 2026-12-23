@@ -3,6 +3,22 @@ import { randomUUID } from "crypto";
 import logger from "../../../utils/logger";
 import { maskPII } from "../../../utils/masking";
 
+/** E.164 phone number format: optional leading '+', country code 1-9, up to 14 digits. */
+const E164_PHONE_REGEX = /^\+?[1-9]\d{1,14}$/;
+
+/**
+ * Validates a phone number against the E.164 format (#1067).
+ * Throws when the number is malformed so invalid numbers are rejected before
+ * any transaction record or provider call is made.
+ */
+function validatePhoneNumber(phoneNumber: string): void {
+  if (typeof phoneNumber !== "string" || !E164_PHONE_REGEX.test(phoneNumber.trim())) {
+    throw new Error(
+      `Invalid phone number format: "${phoneNumber}". Expected E.164 format (e.g. +2376XXXXXXXX).`,
+    );
+  }
+}
+
 interface MtnBalanceResponse {
   availableBalance?: string | number;
   balance?: string | number;
@@ -127,6 +143,7 @@ export class MTNProvider {
     requestId?: string,
   ) {
     const log = requestId ? logger.child({ requestId }) : logger;
+    validatePhoneNumber(phoneNumber);
     log.info(maskPII({ phoneNumber, amount }), "MTN: Requesting payment");
     const startTime = Date.now();
 
@@ -180,6 +197,7 @@ export class MTNProvider {
 
   async sendPayout(phoneNumber: string, amount: string, requestId?: string) {
     const log = requestId ? logger.child({ requestId }) : logger;
+    validatePhoneNumber(phoneNumber);
     log.info(maskPII({ phoneNumber, amount }), "MTN: Sending payout");
     const startTime = Date.now();
 
@@ -303,6 +321,11 @@ export class MTNProvider {
           `Batch size ${items.length} exceeds maximum of ${MAX_BATCH_SIZE}`,
         ),
       };
+    }
+
+    // Validate every phone number before touching the provider (#1067).
+    for (const item of items) {
+      validatePhoneNumber(item.phoneNumber);
     }
 
     log.info(
