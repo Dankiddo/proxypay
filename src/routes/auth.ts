@@ -49,6 +49,49 @@ export const authRoutes = Router();
 export { registerSchema };
 
 /**
+ * Dedicated rate limiter for the token refresh endpoint.
+ * Limits each user to 5 refresh requests per minute to prevent
+ * refresh-token forgery / storage exhaustion attacks.
+ */
+const refreshRateLimitStore = new Map<string, { count: number; resetAt: number }>();
+const REFRESH_RATE_LIMIT_MAX = 5;
+const REFRESH_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+
+export function refreshRateLimiter(req: Request, res: Response, next: () => void): void {
+  const userId =
+    (req as any).user?.id ??
+    (req as any).user?.userId ??
+    (req.body?.userId as string | undefined) ??
+    req.ip ??
+    "anonymous";
+  const key = String(userId);
+  const now = Date.now();
+  const entry = refreshRateLimitStore.get(key);
+
+  if (!entry || entry.resetAt <= now) {
+    refreshRateLimitStore.set(key, {
+      count: 1,
+      resetAt: now + REFRESH_RATE_LIMIT_WINDOW_MS,
+    });
+    next();
+    return;
+  }
+
+  if (entry.count >= REFRESH_RATE_LIMIT_MAX) {
+    const retryAfter = Math.ceil((entry.resetAt - now) / 1000);
+    res.setHeader("Retry-After", String(retryAfter));
+    throw createError(
+      ERROR_CODES.LIMIT_EXCEEDED,
+      "Too many refresh requests. Please try again later.",
+      { error: "RATE_LIMITED", retryAfter },
+    );
+  }
+
+  entry.count += 1;
+  next();
+}
+
+/**
  * POST /api/auth/register
  */
 authRoutes.post(
@@ -245,6 +288,9 @@ authRoutes.post(
         ipAddress: req.ip,
         userAgent: req.get("user-agent"),
       });
+      if (deviceCheck.isNewDevice && user.email) {
+        void emailService.sendNewDeviceLoginAlert(user.email);
+      }
 
       res.json({
         token,

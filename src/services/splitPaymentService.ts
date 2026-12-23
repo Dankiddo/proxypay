@@ -4,6 +4,7 @@ import {
   SplitPaymentLedgerEntry,
   SplitPaymentRecipient,
   CreateRecipientInput,
+  SplitPaymentDbClient,
 } from "../models/splitPayment";
 
 // ---------------------------------------------------------------------------
@@ -162,6 +163,9 @@ export class SplitPaymentService {
    * For 'percentage' recipients the allocated_amount is proportional.
    * For 'fixed' recipients the allocated_amount is the literal split_value.
    * Remainders from floating-point rounding are added to the last recipient.
+   *
+   * All ledger entries are written in one SERIALIZABLE transaction: if any
+   * recipient's entry fails, none of them are persisted.
    */
   async applyRule(
     transactionId: string,
@@ -169,43 +173,22 @@ export class SplitPaymentService {
     totalAmount: number,
     currency: string,
   ): Promise<SplitPaymentLedgerEntry[]> {
-    if (totalAmount <= 0) {
-      throw new Error("totalAmount must be greater than 0.");
-    }
+    this._assertPositiveAmount(totalAmount);
 
-    const rule = await this.model.findRuleById(ruleId);
-    if (!rule) {
-      throw new Error(`Split rule with id '${ruleId}' not found.`);
-    }
-    if (!rule.isActive) {
-      throw new Error(`Split rule '${ruleId}' is inactive and cannot be applied.`);
-    }
-    if (!rule.recipients || rule.recipients.length === 0) {
-      throw new Error(`Split rule '${ruleId}' has no recipients defined.`);
-    }
-
-    // Sort by priority so we can assign remainder to the last entry
-    const sorted: SplitPaymentRecipient[] = [...rule.recipients].sort(
-      (a, b) => a.priority - b.priority,
+    return this.model.runInSerializableTransaction((client) =>
+      this._applyRuleInTransaction(client, transactionId, ruleId, totalAmount, currency),
     );
-
-    const allocations = this._calculateAllocations(sorted, totalAmount);
-
-    const entryInputs = allocations.map((alloc, idx) => ({
-      recipientType: sorted[idx].recipientType,
-      recipientId: sorted[idx].recipientId,
-      recipientLabel: sorted[idx].recipientLabel ?? undefined,
-      splitType: sorted[idx].splitType,
-      allocatedAmount: alloc,
-      currency,
-    }));
-
-    return this.model.createLedgerEntries(transactionId, ruleId, entryInputs);
   }
 
   /**
    * Apply the split rule and mark all ledger entries as 'processing',
    * simulating queue dispatch for actual disbursements.
+   *
+   * The whole distribution is all-or-nothing: the ledger inserts and every
+   * recipient's status update run in a single SERIALIZABLE transaction. If any
+   * recipient's update fails (for example because its row is locked or was
+   * changed concurrently), every update is rolled back and the error is
+   * rethrown, so no recipient is left funded while another is not.
    */
   async processTransaction(
     transactionId: string,
@@ -213,16 +196,38 @@ export class SplitPaymentService {
     totalAmount: number,
     currency: string,
   ): Promise<SplitPaymentLedgerEntry[]> {
-    const entries = await this.applyRule(transactionId, ruleId, totalAmount, currency);
+    this._assertPositiveAmount(totalAmount);
 
-    // Advance each entry to 'processing' to signal queue dispatch
-    const updated: SplitPaymentLedgerEntry[] = [];
-    for (const entry of entries) {
-      const upd = await this.model.updateLedgerEntryStatus(entry.id, "processing");
-      if (upd) updated.push(upd);
-    }
+    return this.model.runInSerializableTransaction(async (client) => {
+      const entries = await this._applyRuleInTransaction(
+        client,
+        transactionId,
+        ruleId,
+        totalAmount,
+        currency,
+      );
 
-    return updated;
+      // Advance each entry to 'processing' to signal queue dispatch
+      const updated: SplitPaymentLedgerEntry[] = [];
+      for (const entry of entries) {
+        const upd = await this.model.updateLedgerEntryStatus(
+          entry.id,
+          "processing",
+          undefined,
+          client,
+        );
+        if (!upd) {
+          // Throwing aborts the transaction and rolls back every recipient.
+          throw new Error(
+            `Split distribution aborted: failed to update ledger entry '${entry.id}' ` +
+              `for recipient '${entry.recipientId}'. No recipients were credited.`,
+          );
+        }
+        updated.push(upd);
+      }
+
+      return updated;
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -272,6 +277,56 @@ export class SplitPaymentService {
   // -------------------------------------------------------------------------
   // Private helpers
   // -------------------------------------------------------------------------
+
+  private _assertPositiveAmount(totalAmount: number): void {
+    if (totalAmount <= 0) {
+      throw new Error("totalAmount must be greater than 0.");
+    }
+  }
+
+  /**
+   * Load the rule and write its ledger entries using the given
+   * transaction-bound client. Must be called from inside
+   * runInSerializableTransaction.
+   */
+  private async _applyRuleInTransaction(
+    client: SplitPaymentDbClient,
+    transactionId: string,
+    ruleId: string,
+    totalAmount: number,
+    currency: string,
+  ): Promise<SplitPaymentLedgerEntry[]> {
+    // Read the rule on the transaction's own connection (primary, not a
+    // replica) so the allocation is based on the same snapshot we write to.
+    const rule = await this.model.findRuleById(ruleId, client);
+    if (!rule) {
+      throw new Error(`Split rule with id '${ruleId}' not found.`);
+    }
+    if (!rule.isActive) {
+      throw new Error(`Split rule '${ruleId}' is inactive and cannot be applied.`);
+    }
+    if (!rule.recipients || rule.recipients.length === 0) {
+      throw new Error(`Split rule '${ruleId}' has no recipients defined.`);
+    }
+
+    // Sort by priority so we can assign remainder to the last entry
+    const sorted: SplitPaymentRecipient[] = [...rule.recipients].sort(
+      (a, b) => a.priority - b.priority,
+    );
+
+    const allocations = this._calculateAllocations(sorted, totalAmount);
+
+    const entryInputs = allocations.map((alloc, idx) => ({
+      recipientType: sorted[idx].recipientType,
+      recipientId: sorted[idx].recipientId,
+      recipientLabel: sorted[idx].recipientLabel ?? undefined,
+      splitType: sorted[idx].splitType,
+      allocatedAmount: alloc,
+      currency,
+    }));
+
+    return this.model.createLedgerEntries(transactionId, ruleId, entryInputs, client);
+  }
 
   /**
    * Calculate the allocated amounts for a sorted list of recipients.

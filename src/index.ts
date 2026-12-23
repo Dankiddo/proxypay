@@ -3,6 +3,10 @@ import "./config/init";
 
 import "./tracer";
 import path from "path";
+import { validateEnvironmentOrExit } from "./config/envValidation";
+import { loadEnvironmentConfig } from "./config/configurations";
+import { initializeFeatureFlags } from "./config/featureFlags";
+import { initializeDatabaseCredentials } from "./config/databaseCredentials";
 import express, { NextFunction, Request, Response } from "express";
 import { IncomingMessage, Server } from "http";
 import compression from "compression";
@@ -150,6 +154,13 @@ import { RequestTracker } from "./utils/requestTracker";
 
 dotenv.config();
 
+// #1083 – Fail fast with a clear message when required env vars are missing.
+validateEnvironmentOrExit();
+
+// #1079 – Load the configuration for the active environment (dev/staging/prod).
+const environmentConfig = loadEnvironmentConfig(process.env.NODE_ENV);
+console.log(`[Config] Loaded configuration for environment: ${environmentConfig.environment}`);
+
 if (process.env.SENTRY_DSN) {
   initSentry(process.env.SENTRY_DSN, process.env.SENTRY_RELEASE);
 }
@@ -249,7 +260,7 @@ app.use(i18nMiddleware);
 app.use(dbConnectionLeakDetector);
 
 const sessionSecret =
-  process.env.SESSION_SECRET || "default-secret-change-in-production";
+  process.env.SESSION_SECRET || environmentConfig.session.secret;
 const redisStore = createRedisStore();
 
 app.use(
@@ -259,8 +270,9 @@ app.use(
     resave: false,
     saveUninitialized: false,
     cookie: {
-      secure: process.env.NODE_ENV === "production",
+      secure: environmentConfig.session.cookieSecure,
       httpOnly: true,
+      sameSite: environmentConfig.session.cookieSameSite,
       maxAge: SESSION_TTL_SECONDS * 1000,
     },
   }),
@@ -946,6 +958,15 @@ async function initializeRuntime(): Promise<void> {
   if (process.env.NODE_ENV === "test") {
     return;
   }
+
+  // #1081 – Resolve database credentials at runtime (secret manager / IAM auth)
+  // instead of relying on a plaintext password in the environment.
+  await initializeDatabaseCredentials();
+  console.log("[DB] Database credentials resolved via runtime credential loader");
+
+  // #1082 – Initialize feature flags (Redis/database backed) before serving traffic.
+  await initializeFeatureFlags();
+  console.log("[FeatureFlags] Feature flag service initialized");
 
   // #393 – Populate the deprecation registry with legacy endpoint notices.
   seedDeprecations();

@@ -5,7 +5,7 @@ import { ADMIN_API_KEY } from "../config/env";
 import { redisClient } from "../config/redis";
 import { getAdminSep10Service } from "../stellar/adminSep10";
 import { evaluateGeoLoginAccess } from "../auth/geo";
-import { queryRead } from "../config/database";
+import { queryRead, queryWrite } from "../config/database";
 import { ScopeGroup } from "../auth/apikeys";
 import { checkAccountStatus } from "./checkAccountStatus";
 
@@ -22,6 +22,65 @@ export interface AuthRequest extends Request {
 }
 
 const SAFE_IMPERSONATION_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const SAFE_CSRF_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const CSRF_SESSION_PREFIX = "csrf:session:";
+
+function isBrowserContext(req: Request): boolean {
+  const userAgent = req.get("user-agent") ?? "";
+  return userAgent.includes("Mozilla");
+}
+
+async function validateCsrfToken(req: Request, res: Response): Promise<boolean> {
+  if (SAFE_CSRF_METHODS.has(req.method.toUpperCase())) {
+    return true;
+  }
+
+  if (!isBrowserContext(req)) {
+    return true;
+  }
+
+  const csrfToken = req.header("X-CSRF-Token");
+  if (!csrfToken) {
+    res.status(403).json({
+      error: "Forbidden",
+      message: "Missing CSRF token",
+    });
+    return false;
+  }
+
+  const sessionId =
+    req.header("X-Session-ID") ??
+    (req as any).sessionID ??
+    (req as any).session?.id;
+
+  if (!sessionId) {
+    res.status(403).json({
+      error: "Forbidden",
+      message: "Missing session for CSRF validation",
+    });
+    return false;
+  }
+
+  try {
+    const expected = await redisClient.get(`${CSRF_SESSION_PREFIX}${sessionId}`);
+    if (!expected || expected !== csrfToken) {
+      res.status(403).json({
+        error: "Forbidden",
+        message: "Invalid CSRF token",
+      });
+      return false;
+    }
+  } catch (err) {
+    console.error("[CSRF] session lookup failed:", err);
+    res.status(403).json({
+      error: "Forbidden",
+      message: "Unable to validate CSRF token",
+    });
+    return false;
+  }
+
+  return true;
+}
 
 function logImpersonationEvent(
   event: "IMPERSONATION_MUTATION_BLOCKED",
@@ -63,6 +122,58 @@ function rejectMutationDuringImpersonation(
   return false;
 }
 
+/**
+ * Resolve whether the current request is a read-only impersonation session.
+ * Checks the JWT claim first, then falls back to the persisted impersonation
+ * record in the database so the flag is enforced even if middleware is bypassed.
+ */
+async function isReadOnlyImpersonation(req: Request): Promise<boolean> {
+  const claims = req.jwtUser;
+  if (claims?.impersonation?.active && claims.impersonation.readOnly) {
+    return true;
+  }
+
+  const impersonatedUserId = claims?.impersonation?.active
+    ? claims.userId
+    : undefined;
+  if (!impersonatedUserId) {
+    return false;
+  }
+
+  try {
+    const result = await queryRead(
+      `SELECT read_only
+         FROM impersonation_sessions
+        WHERE impersonated_user_id = $1
+          AND revoked_at IS NULL
+          AND expires_at > NOW()
+        ORDER BY created_at DESC
+        LIMIT 1`,
+      [impersonatedUserId],
+    );
+    return result.rows[0]?.read_only === true;
+  } catch (err) {
+    console.error("[isReadOnlyImpersonation] DB lookup failed:", err);
+    return false;
+  }
+}
+
+
+/**
+ * Audit-log an API key lookup/usage (#1027). Failures are logged but never
+ * block the request.
+ */
+async function auditApiKeyUse(apiKeyId: string, userId: string): Promise<void> {
+  try {
+    await queryWrite(
+      `INSERT INTO audit_logs (user_id, action, metadata) VALUES ($1, $2, $3)`,
+      [userId, "API_KEY_USED", JSON.stringify({ apiKeyId, timestamp: Date.now() })],
+    );
+  } catch (auditErr) {
+    console.error("[requireAuth] API key audit log failed:", auditErr);
+  }
+}
+
 declare module "express-serve-static-core" {
   interface Request {
     jwtUser?: JWTPayload;
@@ -85,13 +196,18 @@ export const requireAuth = async (
   res: Response,
   next: NextFunction,
 ) => {
+  if (!(await validateCsrfToken(req, res))) {
+    return;
+  }
+
   const apiKey = req.header("X-API-Key");
 
   if (apiKey) {
     // 1. Look up from the database first (scoped keys)
     try {
       const result = await queryRead(
-        `SELECT permissions, is_active, expires_at
+        `SELECT id, user_id, permissions, is_active, expires_at,
+                (expires_at IS NOT NULL AND expires_at <= CURRENT_TIMESTAMP) AS is_expired
            FROM api_keys
           WHERE key = $1
           LIMIT 1`,
@@ -103,12 +219,13 @@ export const requireAuth = async (
         if (!row.is_active) {
           return res.status(401).json({ error: "Unauthorized", message: "API key is inactive" });
         }
-        if (row.expires_at && new Date(row.expires_at) < new Date()) {
+        if (row.is_expired) {
           return res.status(401).json({ error: "Unauthorized", message: "API key has expired" });
         }
 
         (req as AuthRequest).user = { id: "api-key-user", role: "admin" };
         (req as any).apiKeyPermissions = row.permissions;
+        await auditApiKeyUse(row.id, row.user_id);
         return next();
       }
     } catch (err) {
@@ -121,6 +238,7 @@ export const requireAuth = async (
     if (apiKey === ADMIN_API_KEY) {
       (req as AuthRequest).user = { id: "admin-system", role: "admin" };
       (req as any).apiKeyPermissions = ScopeGroup.FULL_ACCESS;
+      await auditApiKeyUse("system-admin-key", "admin-system");
       return next();
     }
 
@@ -141,7 +259,9 @@ export const requireAuth = async (
         scopes: claims.scope.split(/\s+/).filter(Boolean),
       };
       return next();
-    } catch {
+    } catch (err) {
+      // Log OAuth verification failure before falling through to SEP-10
+      console.debug("OAuth verification failed", err);
       // If OAuth fails, try admin SEP-10 token
       try {
         const adminSep10Service = getAdminSep10Service();
@@ -210,13 +330,28 @@ export const requireAdmin = (
  *  3. Role-based fallback: `admin`/`superadmin` are granted all permissions.
  */
 export const requirePermission = (permission: string) => {
-  return (req: Request, res: Response, next: NextFunction) => {
+  return async (req: Request, res: Response, next: NextFunction) => {
     const role = (req as AuthRequest).user?.role ?? req.userRole;
 
     if (!role) {
       return res.status(401).json({
         error: "Unauthorized",
         message: "Authentication required",
+      });
+    }
+
+    // Enforce read-only impersonation at the RBAC decision point as well,
+    // so mutations are blocked even if the auth middleware was bypassed.
+    if (
+      !SAFE_IMPERSONATION_METHODS.has(req.method.toUpperCase()) &&
+      (await isReadOnlyImpersonation(req))
+    ) {
+      if (req.jwtUser) {
+        logImpersonationEvent("IMPERSONATION_MUTATION_BLOCKED", req, req.jwtUser);
+      }
+      return res.status(403).json({
+        error: "Impersonation session is read-only",
+        message: "Mutations are disabled while impersonating a user",
       });
     }
 
@@ -255,6 +390,10 @@ export async function authenticateToken(
   res: Response,
   next: NextFunction,
 ): Promise<void> {
+  if (!(await validateCsrfToken(req, res))) {
+    return;
+  }
+
   const authHeader = req.headers.authorization;
   const token = authHeader && authHeader.split(" ")[1]; // Bearer TOKEN
 
@@ -323,7 +462,10 @@ export async function authenticateToken(
 export function optionalAuthentication(
   req: Request,
   res: Response,
-  next
+  next: NextFunction,
+): void {
+  const authHeader = req.headers.authorization;
+  const token = authHeader && authHeader.split(" ")[1]; // Bearer <redacted>
 
   if (!token) {
     next();
@@ -347,6 +489,28 @@ export function optionalAuthentication(
 export async function verifyTokenStateful(token: string, binding?: string): Promise<JWTPayload> {
   // Run standard cryptographic verification
   const decoded = verifyToken(token);
- 
 
-/* … truncated 943 chars — edit only what you need near the top … */
+  // Stateful checks: a revoked session tombstone or a session-binding
+  // mismatch invalidates an otherwise well-formed token.
+  if (decoded.sessionId && redisClient.isOpen) {
+    const revoked = await redisClient.get(`jwt:revoked:${decoded.sessionId}`);
+    if (revoked) {
+      throw new Error("Invalid token");
+    }
+    const sessionRaw = await redisClient.get(`jwt:session:${decoded.sessionId}`);
+    if (sessionRaw) {
+      try {
+        const session = JSON.parse(sessionRaw) as { userId?: string; binding?: string };
+        const expectedBinding = binding ?? decoded.binding;
+        if (session.binding && expectedBinding && session.binding !== expectedBinding) {
+          throw new Error("Invalid token");
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message === "Invalid token") throw err;
+        // Malformed session record: fall back to cryptographic verification.
+      }
+    }
+  }
+
+  return decoded;
+}

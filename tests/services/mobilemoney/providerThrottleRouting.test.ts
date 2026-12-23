@@ -27,16 +27,34 @@ jest.mock("../../../src/services/mobilemoney/mobileMoneyService_impl.js", () => 
 import { MobileMoneyService } from "../../../src/services/mobilemoney/mobileMoneyService";
 
 describe("MobileMoneyService provider throttling", () => {
-  const originalNodeEnv = process.env.NODE_ENV;
+  const originalEnv = process.env;
 
   beforeEach(() => {
-    process.env.NODE_ENV = "production";
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: "production",
+      MTN_API_KEY: "key",
+      MTN_API_SECRET: "secret",
+      MTN_SUBSCRIPTION_KEY: "subscription",
+      AIRTEL_API_KEY: "key",
+      AIRTEL_API_SECRET: "secret",
+    };
     enqueueProviderCall.mockReset();
     enqueueProviderCall.mockResolvedValue({ success: true });
   });
 
   afterAll(() => {
-    process.env.NODE_ENV = originalNodeEnv;
+    process.env = originalEnv;
+  });
+
+  it("does not queue calls for a provider without credentials", async () => {
+    process.env.MTN_API_KEY = "";
+    const service = new MobileMoneyService();
+
+    await expect(
+      service.initiatePayment("mtn", "+237670000000", "10"),
+    ).rejects.toThrow("'mtn' is not configured. Missing: MTN_API_KEY");
+    expect(enqueueProviderCall).not.toHaveBeenCalled();
   });
 
   it("queues MTN payments", async () => {

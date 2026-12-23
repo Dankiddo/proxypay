@@ -16,7 +16,7 @@ describe("TransactionService - Security Fixes", () => {
 
   beforeEach(() => {
     mockTxModel = {
-      createTransaction: jest.fn().mockResolvedValue({
+      create: jest.fn().mockResolvedValue({
         id: "tx_123",
         userId: "user_456",
         amount: 100,

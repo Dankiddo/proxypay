@@ -4,8 +4,21 @@ import { Transaction } from '../models/transaction';
 import { User } from '../models/users';
 import { maskPhoneNumber, maskStellarAddress } from '../utils/masking';
 import { currencyService } from './currency';
-import { InvoiceModel, InvoiceStatus, type Invoice } from '../models/invoice';
+import { InvoiceModel, InvoiceStatus, InvoiceType, type Invoice } from '../models/invoice';
 import logger from '../utils/logger';
+
+/** `created` is false when another request had already issued the invoice. */
+export type GeneratedInvoice = Invoice & { created: boolean };
+
+const DUPLICATE_INVOICE_CONSTRAINTS = new Set([
+  'uq_invoices_transaction_type',
+  'uq_invoices_user_period',
+]);
+
+function isDuplicateInvoiceError(error: unknown): boolean {
+  const { code, constraint } = (error ?? {}) as { code?: string; constraint?: string };
+  return code === '23505' && DUPLICATE_INVOICE_CONSTRAINTS.has(constraint ?? '');
+}
 
 export class InvoiceService {
   private invoiceModel = new InvoiceModel();
@@ -19,7 +32,59 @@ export class InvoiceService {
     year: number,
     transactions: Transaction[],
     templateId?: string
-  ): Promise<Invoice> {
+  ): Promise<GeneratedInvoice> {
+    return this.createOnce(
+      { user, month, year, transactions, templateId, invoiceType: InvoiceType.Monthly },
+      () => this.invoiceModel.findByUserAndPeriod(user.id, month, year)
+    );
+  }
+
+  /**
+   * Generate and store the invoice for a single transaction. Repeated or
+   * concurrent calls return the invoice that was stored first.
+   */
+  async generateAndStoreTransactionInvoice(
+    user: User,
+    transaction: Transaction,
+    templateId?: string
+  ): Promise<GeneratedInvoice> {
+    const createdAt = new Date(transaction.createdAt);
+    const invoiceType = InvoiceType.Transaction;
+    return this.createOnce(
+      {
+        user,
+        month: createdAt.getUTCMonth() + 1,
+        year: createdAt.getUTCFullYear(),
+        transactions: [transaction],
+        templateId,
+        transactionId: transaction.id,
+        invoiceType,
+      },
+      () => this.invoiceModel.findByTransactionAndType(transaction.id, invoiceType)
+    );
+  }
+
+  /**
+   * Insert an invoice, relying on the database unique indexes to decide which
+   * of several concurrent requests wins. The others get the stored invoice.
+   */
+  private async createOnce(
+    input: {
+      user: User;
+      month: number;
+      year: number;
+      transactions: Transaction[];
+      templateId?: string;
+      transactionId?: string;
+      invoiceType: InvoiceType;
+    },
+    findExisting: () => Promise<Invoice | null>
+  ): Promise<GeneratedInvoice> {
+    const { user, month, year, transactions, templateId, transactionId, invoiceType } = input;
+
+    const alreadyStored = await findExisting();
+    if (alreadyStored) return { ...alreadyStored, created: false };
+
     // Calculate summary by currency
     const currencySummary = this.calculateCurrencySummary(transactions);
 
@@ -32,24 +97,38 @@ export class InvoiceService {
     );
 
     // Create invoice record
-    const invoice = await this.invoiceModel.create({
-      userId: user.id,
-      merchantId: undefined,
-      templateId,
-      billingMonth: month,
-      billingYear: year,
-      currencySummary,
-      status: InvoiceStatus.Generated,
-      pdfSizeBytes: pdfBuffer.length,
-      generatedAt: new Date(),
-    });
+    let invoice: Invoice;
+    try {
+      invoice = await this.invoiceModel.create({
+        userId: user.id,
+        merchantId: undefined,
+        templateId,
+        billingMonth: month,
+        billingYear: year,
+        currencySummary,
+        status: InvoiceStatus.Generated,
+        pdfSizeBytes: pdfBuffer.length,
+        generatedAt: new Date(),
+        transactionId,
+        invoiceType,
+      });
+    } catch (error) {
+      if (!isDuplicateInvoiceError(error)) throw error;
+      const existing = await findExisting();
+      if (!existing) throw error;
+      logger.info(
+        { invoiceId: existing.id, userId: user.id, transactionId },
+        'Invoice was already created by a concurrent request'
+      );
+      return { ...existing, created: false };
+    }
 
     logger.info(
       { invoiceId: invoice.id, userId: user.id },
       `Invoice generated: ${invoice.invoiceNumber}`
     );
 
-    return invoice;
+    return { ...invoice, created: true };
   }
 
   /**

@@ -14,6 +14,66 @@ import { MerchantWebhookModel } from "../models/merchantWebhook";
 import { createHmac } from "crypto";
 
 // ---------------------------------------------------------------------------
+// Conflict handling (Issue #1087)
+// ---------------------------------------------------------------------------
+
+/**
+ * Error thrown when a merchant onboarding operation conflicts with an
+ * existing merchant (e.g. duplicate email). Callers should map this to
+ * HTTP 409 Conflict rather than a generic 500.
+ */
+export class MerchantOnboardingConflictError extends Error {
+  public readonly statusCode = 409;
+  public readonly code = "MERCHANT_CONFLICT";
+  public readonly field?: string;
+
+  constructor(message: string, field?: string) {
+    super(message);
+    this.name = "MerchantOnboardingConflictError";
+    this.field = field;
+  }
+}
+
+/**
+ * Detect PostgreSQL unique-violation errors (SQLSTATE 23505) or equivalent
+ * duplicate-key errors surfaced by the model layer.
+ */
+export function isDuplicateKeyError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: string; errno?: string | number; message?: string; constraint?: string };
+  if (e.code === "23505" || e.code === "ER_DUP_ENTRY" || e.errno === 1062) {
+    return true;
+  }
+  const msg = (e.message || "").toLowerCase();
+  return (
+    msg.includes("duplicate key") ||
+    msg.includes("unique constraint") ||
+    msg.includes("duplicate entry") ||
+    msg.includes("already exists")
+  );
+}
+
+/**
+ * Wrap a merchant-creating operation so duplicate-key races are converted
+ * into a deterministic 409 conflict error. Relies on the DB unique
+ * constraint on merchants.email instead of a check-then-insert pattern.
+ */
+export async function withDuplicateConflictHandling<T>(
+  operation: () => Promise<T>,
+  conflictMessage = "A merchant with this email already exists",
+  field = "email",
+): Promise<T> {
+  try {
+    return await operation();
+  } catch (err) {
+    if (isDuplicateKeyError(err)) {
+      throw new MerchantOnboardingConflictError(conflictMessage, field);
+    }
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
@@ -573,6 +633,23 @@ export class MerchantOnboardingService {
     const summary = await fetchOnboardingAnalytics();
     summary.milestoneAdoption = await this.getMilestoneAnalytics();
     return summary;
+  }
+
+  /**
+   * Create a merchant during onboarding.
+   *
+   * Relies on the unique constraint on merchants.email to prevent duplicate
+   * accounts under concurrent requests (Issue #1087). Duplicate-key errors
+   * are surfaced as a 409 conflict instead of a generic 500.
+   */
+  async createMerchant(
+    data: Parameters<MerchantModel["create"]>[0],
+  ): Promise<Merchant> {
+    return withDuplicateConflictHandling(
+      () => this.merchantModel.create(data),
+      "A merchant with this email already exists",
+      "email",
+    );
   }
 }
 

@@ -33,6 +33,24 @@ import {
 import { createPreferenceChangeHandler } from "../services/preferenceChangeService";
 import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "../middleware/errorHandler";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+
+// Structural validation only: value-level rules (valid theme, ISO currency,
+// toast density) stay in validateSettings() so its 422 messages are unchanged.
+// `version` and `updatedAt` are server-managed and are stripped here so a
+// client cannot overwrite the optimistic-concurrency counter.
+const PatchSettingsSchema = z.object({
+  theme: z.string().max(32).optional(),
+  currency: z.string().max(10).optional(),
+  notifications: z
+    .object({
+      toastDensity: z.string().max(32).optional(),
+      quietMode: z.boolean().optional(),
+    })
+    .optional(),
+  expectedVersion: z.number().int().nonnegative().optional(),
+});
 
 const router = Router();
 
@@ -61,7 +79,7 @@ router.get("/", (req: Request, res: Response): void => {
 // ---------------------------------------------------------------------------
 // PATCH /api/settings
 // ---------------------------------------------------------------------------
-router.patch("/", (req: Request, res: Response): void => {
+router.patch("/", validateRequest(PatchSettingsSchema), (req: Request, res: Response): void => {
   const userId = (req as Request & { user?: { id: string } }).user?.id;
   if (!userId) {
     throw createError(ERROR_CODES.UNAUTHORIZED, "Unauthorized", {

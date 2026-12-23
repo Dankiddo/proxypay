@@ -8,6 +8,31 @@ import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "../middleware/errorHandler";
 import logger from "../utils/logger";
 import { WebhookCircuitBreakerRegistry } from "../services/webhookCircuitBreaker";
+import { z } from "zod";
+import { parseBody } from "../middleware/validation";
+
+// Numeric fields accept numeric strings (previous behaviour used Number()),
+// but NaN/Infinity and out-of-range values are rejected instead of persisted.
+const retryPolicyFields = {
+  maxAttempts: z.coerce.number().int().min(1).max(10).optional(),
+  baseDelayMs: z.coerce.number().int().min(100).max(3_600_000).optional(),
+  maxDelayMs: z.coerce.number().int().min(1000).max(86_400_000).optional(),
+  jitterFactor: z.coerce.number().min(0).max(1).optional(),
+  backoffMultiplier: z.coerce.number().min(1).max(10).optional(),
+  retryableStatusCodes: z.array(z.coerce.number().int().min(100).max(599)).max(100).optional(),
+};
+const CreateRetryPolicyBodySchema = z.object({
+  merchantId: z.string().trim().min(1).max(255),
+  ...retryPolicyFields,
+});
+const UpdateRetryPolicyBodySchema = z.object({
+  ...retryPolicyFields,
+  // Strict boolean: Boolean("false") used to evaluate to true.
+  isActive: z.boolean().optional(),
+});
+const ResetCircuitBreakerBodySchema = z.object({
+  url: z.string().trim().min(1).max(2048),
+});
 
 const retryPolicyService = new WebhookRetryPolicyService();
 
@@ -54,9 +79,10 @@ export async function getRetryPolicy(req: Request, res: Response): Promise<void>
 export async function createRetryPolicy(req: Request, res: Response): Promise<void> {
   requireAdminRole(req);
 
-  const body = req.body as Record<string, unknown>;
+  const body = parseBody(CreateRetryPolicyBodySchema, req, res);
+  if (!body) return;
 
-  if (typeof body.merchantId !== "string" || !body.merchantId.trim()) {
+  if (!body.merchantId) {
     throw createError(ERROR_CODES.INVALID_INPUT, "merchantId is required", {
       message: "merchantId must be a non-empty string",
     });
@@ -66,13 +92,13 @@ export async function createRetryPolicy(req: Request, res: Response): Promise<vo
     merchantId: body.merchantId,
   };
 
-  if (body.maxAttempts !== undefined) input.maxAttempts = Number(body.maxAttempts);
-  if (body.baseDelayMs !== undefined) input.baseDelayMs = Number(body.baseDelayMs);
-  if (body.maxDelayMs !== undefined) input.maxDelayMs = Number(body.maxDelayMs);
-  if (body.jitterFactor !== undefined) input.jitterFactor = Number(body.jitterFactor);
-  if (body.backoffMultiplier !== undefined) input.backoffMultiplier = Number(body.backoffMultiplier);
-  if (Array.isArray(body.retryableStatusCodes)) {
-    input.retryableStatusCodes = body.retryableStatusCodes.map(Number);
+  if (body.maxAttempts !== undefined) input.maxAttempts = body.maxAttempts;
+  if (body.baseDelayMs !== undefined) input.baseDelayMs = body.baseDelayMs;
+  if (body.maxDelayMs !== undefined) input.maxDelayMs = body.maxDelayMs;
+  if (body.jitterFactor !== undefined) input.jitterFactor = body.jitterFactor;
+  if (body.backoffMultiplier !== undefined) input.backoffMultiplier = body.backoffMultiplier;
+  if (body.retryableStatusCodes !== undefined) {
+    input.retryableStatusCodes = body.retryableStatusCodes;
   }
 
   const policy = await retryPolicyService.create(input);
@@ -88,18 +114,19 @@ export async function updateRetryPolicy(req: Request, res: Response): Promise<vo
   requireAdminRole(req);
 
   const { id } = req.params;
-  const body = req.body as Record<string, unknown>;
+  const body = parseBody(UpdateRetryPolicyBodySchema, req, res);
+  if (!body) return;
 
   const input: UpdateRetryPolicyInput = {};
-  if (body.maxAttempts !== undefined) input.maxAttempts = Number(body.maxAttempts);
-  if (body.baseDelayMs !== undefined) input.baseDelayMs = Number(body.baseDelayMs);
-  if (body.maxDelayMs !== undefined) input.maxDelayMs = Number(body.maxDelayMs);
-  if (body.jitterFactor !== undefined) input.jitterFactor = Number(body.jitterFactor);
-  if (body.backoffMultiplier !== undefined) input.backoffMultiplier = Number(body.backoffMultiplier);
-  if (Array.isArray(body.retryableStatusCodes)) {
-    input.retryableStatusCodes = body.retryableStatusCodes.map(Number);
+  if (body.maxAttempts !== undefined) input.maxAttempts = body.maxAttempts;
+  if (body.baseDelayMs !== undefined) input.baseDelayMs = body.baseDelayMs;
+  if (body.maxDelayMs !== undefined) input.maxDelayMs = body.maxDelayMs;
+  if (body.jitterFactor !== undefined) input.jitterFactor = body.jitterFactor;
+  if (body.backoffMultiplier !== undefined) input.backoffMultiplier = body.backoffMultiplier;
+  if (body.retryableStatusCodes !== undefined) {
+    input.retryableStatusCodes = body.retryableStatusCodes;
   }
-  if (body.isActive !== undefined) input.isActive = Boolean(body.isActive);
+  if (body.isActive !== undefined) input.isActive = body.isActive;
 
   const policy = await retryPolicyService.update(id, input);
   if (!policy) {
@@ -180,8 +207,9 @@ export async function getWebhookCircuitBreakerState(req: Request, res: Response)
 export async function resetWebhookCircuitBreaker(req: Request, res: Response): Promise<void> {
   requireAdminRole(req);
 
-  const body = req.body as Record<string, unknown>;
-  const url = typeof body.url === "string" ? body.url.trim() : "";
+  const body = parseBody(ResetCircuitBreakerBodySchema, req, res);
+  if (!body) return;
+  const url = body.url;
   if (!url) {
     throw createError(ERROR_CODES.INVALID_INPUT, "url is required", {
       message: "url must be a non-empty string",

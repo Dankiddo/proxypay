@@ -1,6 +1,7 @@
 import { pool } from "../config/database";
 import { layeredCache } from "./layeredCache";
 import Decimal from "decimal.js";
+import { criticalConfigBackupService } from "./criticalConfigBackupService";
 
 export interface FeeConfiguration {
   id: string;
@@ -42,26 +43,48 @@ const CACHE_KEY_PREFIX = "fee_config:";
 const ACTIVE_CONFIG_KEY = "fee_config:active";
 const CACHE_TTL = 3600; // 1 hour
 
+function validateFeeBounds(feeMinimum: number, feeMaximum: number): void {
+  const minimum = new Decimal(feeMinimum);
+  const maximum = new Decimal(feeMaximum);
+
+  if (
+    !minimum.isFinite() ||
+    !maximum.isFinite() ||
+    minimum.isNegative() ||
+    maximum.isNegative()
+  ) {
+    throw new Error("Fee bounds must be finite and non-negative");
+  }
+
+  if (minimum.greaterThan(maximum)) {
+    throw new Error("feeMinimum must be <= feeMaximum");
+  }
+}
+
 export class FeeService {
   /**
    * Calculate fee using active configuration
    * ISSUE 4 FIX: Use Decimal for precise financial calculations instead of parseFloat
    */
   async calculateFee(amount: number): Promise<FeeResult> {
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw new Error("Amount must be a finite, non-negative number");
+    }
+
     const config = await this.getActiveConfiguration();
     
     // Convert to Decimal for precision
     const amountDec = new Decimal(amount);
     const percentDec = new Decimal(config.feePercentage).dividedBy(100);
     
-    let fee = amountDec.times(percentDec);
-    
-    if (fee.lessThan(config.feeMinimum)) fee = new Decimal(config.feeMinimum);
-    if (fee.greaterThan(config.feeMaximum)) fee = new Decimal(config.feeMaximum);
+    let fee = Decimal.max(
+      config.feeMinimum,
+      Decimal.min(amountDec.times(percentDec), config.feeMaximum),
+    );
 
-    // Round to 2 decimal places (cents)
-    fee = fee.toDecimalPlaces(2);
-    const total = amountDec.plus(fee).toDecimalPlaces(2);
+    // Use banker's rounding when rounding to 2 decimal places (cents).
+    fee = fee.toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN);
+    const total = amountDec.plus(fee).toDecimalPlaces(2, Decimal.ROUND_HALF_EVEN);
 
     return {
       fee: fee.toNumber(),
@@ -77,6 +100,7 @@ export class FeeService {
     // Try cache first
     const cached = await layeredCache.get<FeeConfiguration>(ACTIVE_CONFIG_KEY);
     if (cached) {
+      validateFeeBounds(cached.feeMinimum, cached.feeMaximum);
       return cached;
     }
 
@@ -106,6 +130,7 @@ export class FeeService {
     }
 
     const config = result.rows[0];
+    validateFeeBounds(config.feeMinimum, config.feeMaximum);
     
     // Cache the result
     await layeredCache.set(ACTIVE_CONFIG_KEY, config, CACHE_TTL);
@@ -186,6 +211,8 @@ export class FeeService {
     data: CreateFeeConfigRequest, 
     createdBy: string
   ): Promise<FeeConfiguration> {
+    validateFeeBounds(data.feeMinimum, data.feeMaximum);
+
     const query = `
       INSERT INTO fee_configurations (
         name, description, fee_percentage, fee_minimum, fee_maximum, created_by, updated_by
@@ -215,6 +242,10 @@ export class FeeService {
 
     const config = result.rows[0];
     
+    await criticalConfigBackupService.backupConfigChange({
+      configType: 'fee_configuration', configId: config.id, action: 'CREATE',
+      previousValue: null, newValue: config, changedBy: createdBy,
+    });
     // Log audit entry
     await this.logAuditEntry(config.id, 'CREATE', null, config, createdBy);
     
@@ -235,6 +266,11 @@ export class FeeService {
     if (!oldConfig) {
       return null;
     }
+
+    validateFeeBounds(
+      data.feeMinimum ?? oldConfig.feeMinimum,
+      data.feeMaximum ?? oldConfig.feeMaximum,
+    );
 
     const updateFields: string[] = [];
     const values: any[] = [];
@@ -293,6 +329,10 @@ export class FeeService {
     // Invalidate caches
     await this.invalidateCache(id);
     
+    await criticalConfigBackupService.backupConfigChange({
+      configType: 'fee_configuration', configId: id, action: 'UPDATE',
+      previousValue: oldConfig, newValue: newConfig, changedBy: updatedBy,
+    });
     // Log audit entry
     await this.logAuditEntry(id, 'UPDATE', oldConfig, newConfig, updatedBy, ipAddress, userAgent);
 
@@ -328,6 +368,10 @@ export class FeeService {
     // Invalidate cache
     await this.invalidateCache(id);
     
+    await criticalConfigBackupService.backupConfigChange({
+      configType: 'fee_configuration', configId: id, action: 'DELETE',
+      previousValue: oldConfig, newValue: null, changedBy: deletedBy,
+    });
     // Log audit entry
     await this.logAuditEntry(id, 'DELETE', oldConfig, null, deletedBy, ipAddress, userAgent);
 
@@ -384,6 +428,10 @@ export class FeeService {
       // Invalidate all caches
       await this.invalidateAllCaches();
       
+      await criticalConfigBackupService.backupConfigChange({
+        configType: 'fee_configuration', configId: id, action: 'ACTIVATE',
+        previousValue: null, newValue: config, changedBy: activatedBy,
+      });
       // Log audit entry
       await this.logAuditEntry(id, 'ACTIVATE', null, config, activatedBy, ipAddress, userAgent);
 

@@ -17,6 +17,35 @@ import { Router, Request, Response, NextFunction } from "express";
 import { requireAuth } from "../middleware/auth";
 import { SplitPaymentService } from "../services/splitPaymentService";
 import { SplitPaymentModel } from "../models/splitPayment";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+
+const RecipientSchema = z.object({
+  recipientType: z.enum(["user", "merchant", "phone"]),
+  recipientId: z.string().min(1).max(255),
+  recipientLabel: z.string().max(255).optional(),
+  splitType: z.enum(["percentage", "fixed"]),
+  splitValue: z.number().finite().positive(),
+  priority: z.number().int().min(0).max(1000).optional(),
+});
+
+const CreateSplitRuleSchema = z.object({
+  name: z.string().trim().min(1).max(255),
+  description: z.string().max(2000).optional(),
+  recipients: z.array(RecipientSchema).min(1).max(100),
+});
+
+const UpdateSplitRuleSchema = z.object({
+  name: z.string().trim().min(1).max(255).optional(),
+  description: z.string().max(2000).optional(),
+  isActive: z.boolean().optional(),
+});
+
+const ApplySplitSchema = z.object({
+  ruleId: z.string().min(1).max(255),
+  totalAmount: z.number().finite().positive(),
+  currency: z.string().min(3).max(10).optional(),
+});
 
 // Shared service instance
 const splitPaymentService = new SplitPaymentService(new SplitPaymentModel());
@@ -79,6 +108,7 @@ splitPaymentRulesRouter.get(
 splitPaymentRulesRouter.post(
   "/rules",
   requireAuth,
+  validateRequest(CreateSplitRuleSchema),
   asyncHandler(async (req: Request, res: Response) => {
     const { name, description, recipients } = req.body as {
       name: string;
@@ -150,6 +180,7 @@ splitPaymentRulesRouter.get(
 splitPaymentRulesRouter.put(
   "/rules/:id",
   requireAuth,
+  validateRequest(UpdateSplitRuleSchema),
   asyncHandler(async (req: Request, res: Response) => {
     const { id } = req.params;
     const { name, description, isActive } = req.body as {
@@ -215,6 +246,7 @@ export const splitPaymentTransactionRouter = Router();
 splitPaymentTransactionRouter.post(
   "/:id/split",
   requireAuth,
+  validateRequest(ApplySplitSchema),
   asyncHandler(async (req: Request, res: Response) => {
     const transactionId = req.params.id;
     const { ruleId, totalAmount, currency } = req.body as {

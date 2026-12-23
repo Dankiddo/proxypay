@@ -129,6 +129,7 @@ export const env = cleanEnv(process.env, {
   REFRESH_TOKEN_EXPIRES_IN: str({
     default: process.env.REFRESH_TOKEN_EXPIRES_IN,
     desc: "REFRESH_TOKEN_EXPIRES_IN needs to be set in environment file",
+    example: "7d",
   }),
   REFRESH_TOKEN_SECRET: str({
     default: process.env.REFRESH_TOKEN_SECRET,
@@ -249,7 +250,62 @@ export const env = cleanEnv(process.env, {
     desc: "How often (ms) pool utilization monitoring samples pool gauges",
     example: "5000",
   }),
+  SECRET_ROTATION_ENABLED: bool({
+    default: false,
+    desc: "Whether automated secret rotation is enabled",
+  }),
+  SECRET_ROTATION_INTERVAL_DAYS: num({
+    default: 90,
+    desc: "Number of days between automated secret rotations",
+    example: "90",
+  }),
+  SECRET_RELOAD_INTERVAL_MS: num({
+    default: 300000,
+    desc: "How often (ms) the application reloads secrets from the secret manager without restarting",
+    example: "300000",
+  }),
+  SECRET_MANAGER_PROVIDER: str({
+    default: "env",
+    desc: "Secret manager provider used to load and rotate secrets (e.g. env, aws-secrets-manager, vault)",
+    example: "env",
+  }),
+  JWT_KEY_ROTATION_INTERVAL_DAYS: num({
+    default: 90,
+    desc: "Number of days between automatic JWT signing key rotations",
+    example: "90",
+  }),
+  JWT_KEY_GRACE_PERIOD_DAYS: num({
+    default: 7,
+    desc: "Number of days previous JWT signing keys remain valid for verification after rotation",
+    example: "7",
+  }),
 });
+
+/**
+ * Validates the environment configuration at startup.
+ * Collects all missing/invalid variables and exits the process with a clear
+ * error message listing them, so the server never boots with a broken config.
+ */
+export function validateEnv(): typeof env {
+  const errors: string[] = [];
+
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined || value === null || value === "") {
+      errors.push(key);
+    }
+  }
+
+  if (errors.length > 0) {
+    console.error(
+      `[env] Startup validation failed. Missing or invalid environment variables:\n` +
+        errors.map((key) => `  - ${key}`).join("\n") +
+        `\nPlease set these variables in your environment (or .env file) and restart.`
+    );
+    process.exit(1);
+  }
+
+  return env;
+}
 
 // Re-export specific values for convenience
 export const {
@@ -302,4 +358,11 @@ export const {
   DB_REPLICA_POOL_IDLE_TIMEOUT_MS,
   DB_REPLICA_POOL_CONNECTION_TIMEOUT_MS,
   DB_POOL_MONITOR_INTERVAL_MS,
+  SECRET_ROTATION_ENABLED,
+  SECRET_ROTATION_INTERVAL_DAYS,
+  SECRET_RELOAD_INTERVAL_MS,
+  SECRET_MANAGER_PROVIDER,
+  JWT_KEY_ROTATION_INTERVAL_DAYS,
+  JWT_KEY_GRACE_PERIOD_DAYS,
 } = env;
+

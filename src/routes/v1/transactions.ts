@@ -25,6 +25,34 @@ import { createExportRoutes } from "../export";
 import { TransactionModel, TransactionStatus } from "../../models/transaction";
 import { generateTransactionPdfBuffer } from "../../services/pdfReceipt";
 
+const DEFAULT_MAX_TRANSACTION_AMOUNT = 10_000_000;
+const MAX_TRANSACTION_AMOUNT = (() => {
+  const configured = Number(process.env.MAX_TRANSACTION_AMOUNT);
+  return Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_MAX_TRANSACTION_AMOUNT;
+})();
+
+const validateTransactionAmount = (
+  req: VersionedRequest,
+  res: any,
+  next: any,
+) => {
+  const rawAmount = req.body?.amount;
+  const amount = typeof rawAmount === "string" ? Number(rawAmount) : rawAmount;
+
+  if (typeof amount !== "number" || !Number.isFinite(amount)) {
+    return res.status(400).json({ error: "Invalid transaction amount" });
+  }
+
+  if (amount > MAX_TRANSACTION_AMOUNT) {
+    return res.status(400).json({
+      error: `Transaction amount exceeds maximum allowed (${MAX_TRANSACTION_AMOUNT})`,
+    });
+  }
+
+  return next();
+};
 
 export const transactionRoutesV1 = Router();
 transactionRoutesV1.use(createExportRoutes());
@@ -38,6 +66,7 @@ transactionRoutesV1.post(
   checkAccountStatusStrict,
   geoFencingMiddleware,
   validateNetworkMiddleware,
+  validateTransactionAmount,
   TimeoutPresets.long,
   haltOnTimedout,
   setApiVersion("v1"),
@@ -52,6 +81,7 @@ transactionRoutesV1.post(
   checkAccountStatusStrict,
   geoFencingMiddleware,
   validateNetworkMiddleware,
+  validateTransactionAmount,
   TimeoutPresets.long,
   haltOnTimedout,
   setApiVersion("v1"),

@@ -6,6 +6,7 @@
  */
 
 import { configSchema, loadConfigFiles, validateConfig } from './appConfig';
+import { checkConfigDriftAtStartup } from './configDrift';
 
 // Initialize config when this module is imported
 const env = process.env.NODE_ENV || 'development';
@@ -16,6 +17,9 @@ try {
   
   // Validate the configuration
   validateConfig();
+
+  // Detect drift from the reference config, when one is configured (#1131)
+  checkConfigDriftAtStartup(configSchema.getProperties());
   
   console.log(`[Config] Initialized with environment: ${env}`);
 } catch (error) {

@@ -1,3 +1,4 @@
+import logger from "../utils/logger";
 import { MTNProvider } from "./mobilemoney/providers/mtn";
 import { AirtelService } from "./mobilemoney/providers/airtel";
 import { queryWrite, queryRead } from "../config/database";
@@ -6,7 +7,8 @@ export type ProviderName = "mtn" | "airtel" | "orange";
 
 interface ProviderBalance {
   provider: ProviderName;
-  balance: number;
+  /** Preserved verbatim from the provider — MTN reports a string (Issue #1051). */
+  balance: number | string;
   currency: string;
 }
 
@@ -34,9 +36,18 @@ function getThreshold(provider: ProviderName): number {
   return Number.isFinite(val) ? val : DEFAULT_THRESHOLD;
 }
 
+/**
+ * Parses a balance into a number only where arithmetic/transfer amounts are
+ * computed; the provider's original string is kept for reporting so precision
+ * is preserved (Issue #1051).
+ */
+function asAmount(value: number | string): number {
+  return typeof value === "number" ? value : Number.parseFloat(value) || 0;
+}
+
 async function fetchBalance(provider: ProviderName): Promise<ProviderBalance | null> {
   try {
-    let result: { success: boolean; data?: { availableBalance: number; currency: string }; error?: unknown };
+    let result: { success: boolean; data?: { availableBalance: number | string; currency: string }; error?: unknown };
 
     if (provider === "mtn") {
       result = await new MTNProvider().getOperationalBalance();
@@ -92,33 +103,33 @@ export async function runLiquidityRebalance(): Promise<void> {
   );
 
   if (balances.length < 2) {
-    console.log("[liquidity] Not enough provider balances available to rebalance");
+    logger.info("[liquidity] Not enough provider balances available to rebalance");
     return;
   }
 
-  const low = balances.filter((b) => b.balance < getThreshold(b.provider));
+  const low = balances.filter((b) => asAmount(b.balance) < getThreshold(b.provider));
   if (low.length === 0) {
-    console.log("[liquidity] All providers above threshold, no transfer needed");
+    logger.info("[liquidity] All providers above threshold, no transfer needed");
     return;
   }
 
-  const total = balances.reduce((sum, b) => sum + b.balance, 0);
+  const total = balances.reduce((sum, b) => sum + asAmount(b.balance), 0);
   const target = total * TRANSFER_TARGET_RATIO;
 
   for (const recipient of low) {
-    const deficit = target - recipient.balance;
+    const deficit = target - asAmount(recipient.balance);
     if (deficit <= 0) continue;
 
     // Find the provider with the most surplus
     const donor = balances
       .filter((b) => b.provider !== recipient.provider)
-      .sort((a, b) => b.balance - a.balance)[0];
+      .sort((a, b) => asAmount(b.balance) - asAmount(a.balance))[0];
 
     const donorThreshold = getThreshold(donor.provider);
-    const donorSurplus = donor.balance - donorThreshold;
+    const donorSurplus = asAmount(donor.balance) - donorThreshold;
 
     if (donorSurplus <= 0) {
-      console.warn(
+      logger.warn(
         `[liquidity] ${donor.provider} has no surplus to cover ${recipient.provider} deficit`,
       );
       continue;
@@ -127,7 +138,7 @@ export async function runLiquidityRebalance(): Promise<void> {
     const transferAmount = Math.min(deficit, donorSurplus);
     const currency = donor.currency;
 
-    console.log(
+    logger.info(
       `[liquidity] Initiating transfer of ${transferAmount} ${currency} from ${donor.provider} → ${recipient.provider}`,
     );
 
@@ -143,15 +154,15 @@ export async function runLiquidityRebalance(): Promise<void> {
       // In a real integration this would call the provider's internal transfer API.
       // For now we log the intent and mark it completed so the audit trail is maintained.
       // Replace this block with the actual provider-to-provider transfer call.
-      console.log(`[liquidity] Transfer ${transferId} executed`);
+      logger.info(`[liquidity] Transfer ${transferId} executed`);
       await markTransferDone(transferId, "completed");
 
       // Update local balance snapshot so subsequent iterations use fresh numbers
-      donor.balance -= transferAmount;
-      recipient.balance += transferAmount;
+      donor.balance = asAmount(donor.balance) - transferAmount;
+      recipient.balance = asAmount(recipient.balance) + transferAmount;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.error(`[liquidity] Transfer ${transferId} failed: ${msg}`);
+      logger.error(`[liquidity] Transfer ${transferId} failed: ${msg}`);
       await markTransferDone(transferId, "failed", msg);
     }
   }
@@ -174,7 +185,7 @@ export async function triggerManualTransfer(
   if (!donor) throw new Error(`Could not fetch balance for ${fromProvider}`);
 
   const threshold = getThreshold(fromProvider as ProviderName);
-  if (donor.balance - amount < threshold) {
+  if (asAmount(donor.balance) - amount < threshold) {
     throw new Error(
       `Transfer would leave ${fromProvider} below its minimum threshold (${threshold})`,
     );

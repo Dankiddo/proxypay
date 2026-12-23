@@ -1,0 +1,66 @@
+{
+  "security": {
+    "requireTls": true,
+    "forceHttps": true,
+    "hsts": {
+      "enabled": true,
+      "maxAgeSeconds": 31536000,
+      "includeSubDomains": true,
+      "preload": true
+    },
+    "cors": {
+      "enabled": true,
+      "allowedOrigins": "${CORS_ALLOWED_ORIGINS}",
+      "allowCredentials": false
+    },
+    "helmet": {
+      "enabled": true,
+      "contentSecurityPolicy": true,
+      "xFrameOptions": "deny",
+      "noSniff": true
+    },
+    "trustProxy": true,
+    "cookie": {
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "strict"
+    },
+    "jwt": {
+      "algorithm": "RS256",
+      "expiresInSeconds": 900,
+      "requireIssuer": true,
+      "requireAudience": true
+    },
+    "password": {
+      "minLength": 12,
+      "requireUppercase": true,
+      "requireLowercase": true,
+      "requireNumber": true,
+      "requireSymbol": true
+    }
+  },
+  "rateLimits": {
+    "enabled": true,
+    "global": {
+      "windowMs": 60000,
+      "max": 100
+    },
+    "auth": {
+      "windowMs": 900000,
+      "max": 5,
+      "blockDurationMs": 900000,
+      "skipSuccessfulRequests": false
+    },
+    "payment": {
+      "windowMs": 60000,
+      "max": 10,
+      "blockDurationMs": 300000,
+      "skipSuccessfulRequests": false
+    },
+    "sensitive": {
+      "windowMs": 60000,
+      "max": 5,
+      "blockDurationMs": 600000
+    }
+  }
+}

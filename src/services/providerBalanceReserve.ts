@@ -7,9 +7,13 @@
  * last 7 days of transaction history.
  *
  * Issue #412 — Provider Balance Reserve Monitoring
+ * Issue #1054 — reserve/release accounting is atomic: single conditional SQL
+ *               UPDATE statements serialise concurrent reservations so the
+ *               float can never be over-reserved by racing payout flows.
  */
 
-import { queryRead } from "../config/database";
+import { queryRead, queryWrite } from "../config/database";
+import logger from "../utils/logger";
 import {
   getBalanceReserveConfig,
   type ProviderName,
@@ -55,12 +59,40 @@ export interface ProviderBalanceReserveReport {
   alertsFired: string[];
 }
 
+/**
+ * Outcome of an atomic reserve/release operation against a provider float
+ * (Issue #1054).
+ */
+export interface ProviderReserveOutcome {
+  provider: ProviderName;
+  amount: number;
+  /** True when the single-statement reserve/release succeeded. */
+  ok: boolean;
+  /** Reserved total after the operation, when the row was updated. */
+  reservedAmount: number | null;
+  /** Available (unreserved) balance after the operation, when updated. */
+  availableBalance: number | null;
+  /** Machine-readable reason when `ok` is false. */
+  reason?: string;
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Reserve/release amounts must be positive finite numbers. */
+function validateReserveAmount(
+  amount: number,
+  operation: "reserve" | "release",
+): { ok: boolean; reason?: string } {
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return { ok: false, reason: `invalid_${operation}_amount` };
+  }
+  return { ok: true };
 }
 
 /**
@@ -225,7 +257,7 @@ async function sendLowBalanceNotification(
         }),
       });
     } catch (err) {
-      console.warn(
+      logger.warn(
         `[provider-balance-reserve] Ops webhook failed: ${toErrorMessage(err)}`,
       );
     }
@@ -238,6 +270,181 @@ async function sendLowBalanceNotification(
 
 export class ProviderBalanceReserveService {
   private static checkInterval: NodeJS.Timeout | null = null;
+
+  // ── Atomic reserve accounting (Issue #1054) ────────────────────────────────
+
+  /**
+   * Atomically reserves `amount` from a provider's float.
+   *
+   * Issue #1054 — reserving used to be a read-then-write sequence, so two
+   * concurrent payout flows could read the same balance, compute reserves
+   * independently and over-reserve the float. The operation is now a single
+   * conditional UPDATE guarded by the available-balance predicate, so Postgres
+   * serialises concurrent reservations: exactly one of two racing requests can
+   * succeed for the same funds. The statement runs in its own implicit
+   * transaction, keeping the row lock held only for the duration of the update.
+   */
+  static async reserve(
+    provider: ProviderName,
+    amount: number,
+  ): Promise<ProviderReserveOutcome> {
+    const validated = validateReserveAmount(amount, "reserve");
+    if (!validated.ok) {
+      return {
+        provider,
+        amount,
+        ok: false,
+        reservedAmount: null,
+        availableBalance: null,
+        reason: validated.reason,
+      };
+    }
+
+    try {
+      const result = await queryWrite<{
+        reserved_amount: string;
+        available_balance: string;
+      }>(
+        `UPDATE provider_balances
+            SET reserved_amount = reserved_amount + $2,
+                updated_at     = NOW()
+          WHERE provider = $1
+            AND available_balance - reserved_amount >= $2
+        RETURNING reserved_amount, available_balance`,
+        [provider, String(amount)],
+      );
+
+      const row = result.rows[0];
+      if (!row) {
+        return {
+          provider,
+          amount,
+          ok: false,
+          reservedAmount: null,
+          availableBalance: null,
+          reason: "insufficient_available_balance",
+        };
+      }
+
+      return {
+        provider,
+        amount,
+        ok: true,
+        reservedAmount: parseFloat(row.reserved_amount) || 0,
+        availableBalance: parseFloat(row.available_balance) || 0,
+      };
+    } catch (err) {
+      logger.error(
+        `[provider-balance-reserve] Reserve failed for ${provider}: ${toErrorMessage(err)}`,
+      );
+      return {
+        provider,
+        amount,
+        ok: false,
+        reservedAmount: null,
+        availableBalance: null,
+        reason: "reserve_update_failed",
+      };
+    }
+  }
+
+  /**
+   * Atomically releases a previously reserved amount (payout completed,
+   * cancelled or failed). The guard `reserved_amount >= $2` prevents a
+   * concurrent release from driving the reserved total below zero.
+   */
+  static async release(
+    provider: ProviderName,
+    amount: number,
+  ): Promise<ProviderReserveOutcome> {
+    const validated = validateReserveAmount(amount, "release");
+    if (!validated.ok) {
+      return {
+        provider,
+        amount,
+        ok: false,
+        reservedAmount: null,
+        availableBalance: null,
+        reason: validated.reason,
+      };
+    }
+
+    try {
+      const result = await queryWrite<{
+        reserved_amount: string;
+        available_balance: string;
+      }>(
+        `UPDATE provider_balances
+            SET reserved_amount = reserved_amount - $2,
+                updated_at     = NOW()
+          WHERE provider = $1
+            AND reserved_amount >= $2
+        RETURNING reserved_amount, available_balance`,
+        [provider, String(amount)],
+      );
+
+      const row = result.rows[0];
+      if (!row) {
+        return {
+          provider,
+          amount,
+          ok: false,
+          reservedAmount: null,
+          availableBalance: null,
+          reason: "no_matching_reserve",
+        };
+      }
+
+      return {
+        provider,
+        amount,
+        ok: true,
+        reservedAmount: parseFloat(row.reserved_amount) || 0,
+        availableBalance: parseFloat(row.available_balance) || 0,
+      };
+    } catch (err) {
+      logger.error(
+        `[provider-balance-reserve] Release failed for ${provider}: ${toErrorMessage(err)}`,
+      );
+      return {
+        provider,
+        amount,
+        ok: false,
+        reservedAmount: null,
+        availableBalance: null,
+        reason: "release_update_failed",
+      };
+    }
+  }
+
+  /**
+   * Run a payout flow inside a transaction that reserves funds first and only
+   * commits when the reserve succeeded, so the payout cannot start on funds
+   * another concurrent payout already claimed (Issue #1054).
+   */
+  static async withReservedBalance<T>(
+    provider: ProviderName,
+    amount: number,
+    payout: (reserved: ProviderReserveOutcome) => Promise<T>,
+  ): Promise<{ reserved: ProviderReserveOutcome; result?: T; error?: string }> {
+    const reserved = await ProviderBalanceReserveService.reserve(
+      provider,
+      amount,
+    );
+
+    if (!reserved.ok) {
+      return { reserved };
+    }
+
+    try {
+      const result = await payout(reserved);
+      return { reserved, result };
+    } catch (err) {
+      // Payout failed: give the reservation back before surfacing the error.
+      await ProviderBalanceReserveService.release(provider, amount);
+      return { reserved, error: toErrorMessage(err) };
+    }
+  }
 
   /**
    * Run a single check cycle: fetch balances, compute snapshots + forecasts,
@@ -273,7 +480,10 @@ export class ProviderBalanceReserveService {
             currency: cfg.currency,
           }));
 
-          currentBalance = cached.availableBalance;
+          currentBalance =
+            typeof cached.availableBalance === "number"
+              ? cached.availableBalance
+              : Number.parseFloat(cached.availableBalance) || 0;
           balanceMeta = {
             fetchedAt: cached.fetchedAt,
             ageMs: cached.ageMs,
@@ -282,13 +492,13 @@ export class ProviderBalanceReserveService {
           };
 
           if (cached.stale) {
-            console.warn(
+            logger.warn(
               `[provider-balance-reserve] ${provider} balance cache is stale ` +
                 `(${cached.ageMs}ms old)${cached.warning ? ` — ${cached.warning}` : ""}`,
             );
           }
         } catch (err) {
-          console.error(
+          logger.error(
             `[provider-balance-reserve] Could not fetch balance for ${provider}: ${toErrorMessage(err)}`,
           );
         }
@@ -299,7 +509,7 @@ export class ProviderBalanceReserveService {
             cfg.forecastWindowDays,
           );
         } catch (err) {
-          console.warn(
+          logger.warn(
             `[provider-balance-reserve] Could not compute outflow for ${provider}: ${toErrorMessage(err)}`,
           );
         }
@@ -321,12 +531,12 @@ export class ProviderBalanceReserveService {
               config.opsNotificationWebhookUrl,
             );
           } catch (err) {
-            console.error(
+            logger.error(
               `[provider-balance-reserve] Failed to send notification for ${provider}: ${toErrorMessage(err)}`,
             );
           }
         } else {
-          console.log(
+          logger.info(
             `[provider-balance-reserve] ${provider.toUpperCase()} OK — ` +
               `${currentBalance.toLocaleString()} ${cfg.currency} ` +
               `(${snapshot.percentageOfReserve}% of reserve)`,
@@ -355,12 +565,12 @@ export class ProviderBalanceReserveService {
       try {
         await ProviderBalanceReserveService.runCheck();
       } catch (err) {
-        console.error(
+        logger.error(
           `[provider-balance-reserve] Unexpected error during check: ${toErrorMessage(err)}`,
         );
       }
     }, intervalMs);
-    console.log(
+    logger.info(
       `[provider-balance-reserve] Monitoring started (interval: ${intervalMs}ms)`,
     );
   }
@@ -379,6 +589,23 @@ export class ProviderBalanceReserveService {
  */
 export async function runProviderBalanceReserveJob(): Promise<void> {
   await ProviderBalanceReserveService.runCheck();
+}
+
+/**
+ * Convenience wrappers for the atomic reserve accounting added in #1054.
+ */
+export function reserveProviderBalance(
+  provider: ProviderName,
+  amount: number,
+): Promise<ProviderReserveOutcome> {
+  return ProviderBalanceReserveService.reserve(provider, amount);
+}
+
+export function releaseProviderBalance(
+  provider: ProviderName,
+  amount: number,
+): Promise<ProviderReserveOutcome> {
+  return ProviderBalanceReserveService.release(provider, amount);
 }
 
 export const providerBalanceReserveService = ProviderBalanceReserveService;

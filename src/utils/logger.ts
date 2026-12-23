@@ -26,7 +26,15 @@ import { REDACT_KEYS } from './redact';
 
 const SERVICE_NAME = process.env.SERVICE_NAME ?? 'proxypay-api';
 const INSTANCE_ID = `${os.hostname()}:${process.pid}`;
-const LOG_LEVEL = process.env.LOG_LEVEL ?? 'info';
+
+/**
+ * Default log level is 'warn' in production so that info/debug messages
+ * containing payment details never reach log aggregation services.
+ * Set LOG_LEVEL=info explicitly to enable verbose logging in non-production
+ * environments only.
+ */
+const DEFAULT_LOG_LEVEL = process.env.NODE_ENV === 'production' ? 'warn' : 'info';
+const LOG_LEVEL = process.env.LOG_LEVEL ?? DEFAULT_LOG_LEVEL;
 
 // ---------------------------------------------------------------------------
 // Transport configuration

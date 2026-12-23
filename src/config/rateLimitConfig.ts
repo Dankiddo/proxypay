@@ -36,6 +36,16 @@ const overrides: Partial<Record<string, Partial<RateLimitConfig>>> = {
     payment:  { max: 600,  windowMs: 60_000 },
     readonly: { max: 3000, windowMs: 60_000 },
   },
+  staging: {
+    auth:     { max: 10,  windowMs: 60_000 },
+    payment:  { max: 120, windowMs: 60_000 },
+    readonly: { max: 600, windowMs: 60_000 },
+  },
+  production: {
+    auth:     { max: 5,   windowMs: 60_000 },
+    payment:  { max: 60,  windowMs: 60_000 },
+    readonly: { max: 300, windowMs: 60_000 },
+  },
 };
 
 function buildConfig(): RateLimitConfig {

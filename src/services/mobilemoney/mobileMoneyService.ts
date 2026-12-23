@@ -1,3 +1,4 @@
+import "dotenv/config";
 import { executeWithCircuitBreaker } from "../../utils/circuitBreaker";
 import {
   providerFailoverAlerts,
@@ -7,6 +8,19 @@ import {
 } from "../../utils/metrics";
 import logger from "../../utils/logger";
 import { enqueueProviderCall } from "./providerThrottle";
+import {
+  markProviderDegraded,
+  markProviderHealthy,
+  ProviderName,
+} from "./providers/healthCheck";
+import {
+  assertProviderConfigured,
+  validateProviderConfiguration,
+} from "./providers/configValidation";
+
+// Runs when the module loads, so the API server and the standalone worker both
+// refuse to start with an incomplete provider configuration.
+validateProviderConfiguration();
 
 export type ProviderTransactionStatus =
   | "completed"
@@ -32,6 +46,7 @@ export interface MobileMoneyProvider {
     phoneNumber: string,
     amount: string,
     requestId?: string,
+    currency?: string,
   ): Promise<{ success: boolean; data?: unknown; error?: unknown }>;
   sendPayout(
     phoneNumber: string,
@@ -59,6 +74,9 @@ const { MobileMoneyService: BaseMobileMoneyService } = require("./mobileMoneySer
 
 const THROTTLED_PROVIDERS = new Set(["mtn", "airtel"]);
 
+/** Providers the health failover overrides know about. */
+const HEALTH_TRACKED_PROVIDERS = new Set<string>(["mtn", "airtel", "orange"]);
+
 class ThrottledMobileMoneyService extends BaseMobileMoneyService {
   private readonly hasInjectedProviders: boolean;
 
@@ -75,25 +93,103 @@ class ThrottledMobileMoneyService extends BaseMobileMoneyService {
     );
   }
 
-  initiatePayment(provider: string, phoneNumber: string, amount: string) {
-    if (!this.shouldThrottle(provider)) {
-      return super.initiatePayment(provider, phoneNumber, amount);
+  /**
+   * Issue #1055 — immediate failover. Every provider interaction reports its
+   * outcome to the health layer: failures mark the provider degraded for
+   * routing right away instead of waiting for the next scheduled health
+   * check, and successes clear a previously applied override.
+   */
+  private async trackProviderHealth<T extends { success?: boolean }>(
+    provider: string,
+    operation: string,
+    call: () => Promise<T>,
+  ): Promise<T> {
+    const normalized = provider.toLowerCase();
+    if (!HEALTH_TRACKED_PROVIDERS.has(normalized)) {
+      return call();
     }
-    return enqueueProviderCall({ operation: "payment", provider, phoneNumber, amount });
+
+    try {
+      const result = await call();
+      if (result && result.success === false) {
+        await markProviderDegraded(
+          normalized as ProviderName,
+          `${operation} failed`,
+        );
+      } else {
+        await markProviderHealthy(normalized as ProviderName);
+      }
+      return result;
+    } catch (error) {
+      await markProviderDegraded(
+        normalized as ProviderName,
+        error instanceof Error ? error.message : `${operation} failed`,
+      );
+      throw error;
+    }
   }
 
-  sendPayout(provider: string, phoneNumber: string, amount: string) {
-    if (!this.shouldThrottle(provider)) {
-      return super.sendPayout(provider, phoneNumber, amount);
+  /** Also covers backup providers, which the base class resolves through here. */
+  async getProviderOrThrow(providerKey: string): Promise<MobileMoneyProvider> {
+    if (!this.providers.has(providerKey)) {
+      assertProviderConfigured(providerKey);
     }
-    return enqueueProviderCall({ operation: "payout", provider, phoneNumber, amount });
+    return super.getProviderOrThrow(providerKey);
   }
 
-  sendBatchPayout(provider: string, items: BatchPayoutItem[]) {
-    if (!this.shouldThrottle(provider)) {
-      return super.sendBatchPayout(provider, items);
+  /** Throttled calls bypass getProviderOrThrow, so check before queueing them. */
+  private assertCanEnqueue(provider: string): void {
+    // Sandbox mode blocks external providers itself, with its own error.
+    if (process.env.IS_SANDBOX !== "true") {
+      assertProviderConfigured(provider);
     }
-    return enqueueProviderCall({ operation: "batchPayout", provider, items });
+  }
+
+  async initiatePayment(
+    provider: string,
+    phoneNumber: string,
+    amount: string,
+    currency?: string,
+  ) {
+    if (!this.shouldThrottle(provider)) {
+      return this.trackProviderHealth(provider, "payment", () =>
+        super.initiatePayment(provider, phoneNumber, amount, currency),
+      );
+    }
+    this.assertCanEnqueue(provider);
+    return this.trackProviderHealth(provider, "payment", () =>
+      enqueueProviderCall({
+        operation: "payment",
+        provider,
+        phoneNumber,
+        amount,
+        currency,
+      }),
+    );
+  }
+
+  async sendPayout(provider: string, phoneNumber: string, amount: string) {
+    if (!this.shouldThrottle(provider)) {
+      return this.trackProviderHealth(provider, "payout", () =>
+        super.sendPayout(provider, phoneNumber, amount),
+      );
+    }
+    this.assertCanEnqueue(provider);
+    return this.trackProviderHealth(provider, "payout", () =>
+      enqueueProviderCall({ operation: "payout", provider, phoneNumber, amount }),
+    );
+  }
+
+  async sendBatchPayout(provider: string, items: BatchPayoutItem[]) {
+    if (!this.shouldThrottle(provider)) {
+      return this.trackProviderHealth(provider, "batch payout", () =>
+        super.sendBatchPayout(provider, items),
+      );
+    }
+    this.assertCanEnqueue(provider);
+    return this.trackProviderHealth(provider, "batch payout", () =>
+      enqueueProviderCall({ operation: "batchPayout", provider, items }),
+    );
   }
 }
 

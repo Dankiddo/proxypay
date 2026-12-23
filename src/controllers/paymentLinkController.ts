@@ -3,6 +3,38 @@ import crypto from "crypto";
 import QRCode from "qrcode";
 import { PaymentLinkModel } from "../models/paymentLink";
 import { TransactionModel, TransactionStatus } from "../models/transaction";
+import { z } from "zod";
+import { parseBody } from "../middleware/validation";
+
+const httpUrl = z
+  .string()
+  .max(2048)
+  .url()
+  .refine((u) => /^https?:\/\//i.test(u), "Only http(s) URLs are allowed");
+
+const CreatePaymentLinkSchema = z.object({
+  // Accept numbers or numeric strings (handler previously used parseFloat).
+  amount: z.union([
+    z.number().finite().positive(),
+    z.string().regex(/^\d+(\.\d+)?$/, "Amount must be a positive number"),
+  ]),
+  currency: z.string().min(3).max(10).optional(),
+  description: z.string().max(1000).optional(),
+  // Strict boolean: Boolean("false") used to evaluate to true.
+  isOneTime: z.boolean().optional(),
+  stellarAddress: z.string().max(56),
+  redirectSuccessUrl: httpUrl.optional(),
+  redirectFailUrl: httpUrl.optional(),
+  expiresIn: z.coerce.number().int().positive().max(365 * 24 * 3600).optional(),
+  timezone: z.string().max(64).nullable().optional(),
+  merchantId: z.string().max(255).optional(),
+});
+
+const ProcessPaymentSchema = z.object({
+  phoneNumber: z.string().min(1).max(32),
+  provider: z.string().min(1).max(32),
+});
+import { twoFactorWithdrawalService } from "../services/twoFactorWithdrawalService";
 
 const paymentLinkModel = new PaymentLinkModel();
 const transactionModel = new TransactionModel();
@@ -21,6 +53,8 @@ export async function createPaymentLinkHandler(
   res: Response,
 ): Promise<Response> {
   try {
+    const body = parseBody(CreatePaymentLinkSchema, req, res);
+    if (!body) return res;
     const {
       amount,
       currency = "XAF",
@@ -31,10 +65,10 @@ export async function createPaymentLinkHandler(
       redirectFailUrl,
       expiresIn, // in seconds
       timezone,  // optional IANA timezone name, e.g. "Africa/Lagos"
-    } = req.body;
+    } = body;
 
     // Validate inputs
-    const parsedAmount = parseFloat(amount);
+    const parsedAmount = typeof amount === "number" ? amount : parseFloat(amount);
     if (isNaN(parsedAmount) || parsedAmount <= 0) {
       return res
         .status(400)
@@ -69,9 +103,36 @@ export async function createPaymentLinkHandler(
     }
 
     // Get active merchant ID from the authenticated session
-    const merchantId = (req as any).user?.id || req.body.merchantId;
+    const merchantId = (req as any).user?.id || body.merchantId;
     if (!merchantId) {
       return res.status(401).json({ error: "Merchant ID not authenticated" });
+    }
+
+    const twoFactorToken =
+      typeof req.body.twoFactorToken === "string"
+        ? req.body.twoFactorToken
+        : req.get("x-2fa-token");
+    const backupCode =
+      typeof req.body.backupCode === "string" ? req.body.backupCode : undefined;
+
+    if (!twoFactorToken && !backupCode) {
+      return res.status(401).json({
+        code: "TWO_FACTOR_REQUIRED",
+        error: "Provide a TOTP token or backup code to create a payment link",
+      });
+    }
+
+    const verificationResult =
+      await twoFactorWithdrawalService.verifyHighRiskOperation2FA({
+        userId: merchantId,
+        token: twoFactorToken,
+        backupCode,
+      });
+    if (!verificationResult.success) {
+      return res.status(401).json({
+        code: "TWO_FACTOR_INVALID",
+        error: verificationResult.error || "Invalid 2FA token or backup code",
+      });
     }
 
     // Generate unique random token
@@ -207,7 +268,9 @@ export async function processPaymentHandler(
 ): Promise<Response> {
   try {
     const { token } = req.params;
-    const { phoneNumber, provider } = req.body;
+    const body = parseBody(ProcessPaymentSchema, req, res);
+    if (!body) return res;
+    const { phoneNumber, provider } = body;
 
     if (!phoneNumber || !provider) {
       return res

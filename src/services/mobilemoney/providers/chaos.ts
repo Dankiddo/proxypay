@@ -1,6 +1,12 @@
 import { MobileMoneyProvider, ProviderTransactionStatus } from "../mobileMoneyService";
 import logger from "../../../utils/logger";
 
+// NOTE: Integration tests for chaos injection live in
+// src/services/mobilemoney/providers/__tests__/chaos.integration.test.ts
+// They wrap mock providers with ChaosMiddleware and route them through
+// FailoverMobileMoneyProvider to verify timeout, error, drop and partial
+// failure handling end to end.
+
 export interface ChaosConfig {
   enabled: boolean;
   latencyChance: number; // 0 to 1
@@ -86,6 +92,23 @@ export class ChaosMiddleware implements MobileMoneyProvider {
     this.config = normalizeConfig(config);
   }
 
+  /**
+   * Wrap a provider with chaos middleware when chaos is enabled via config/env.
+   * Returns the provider untouched when chaos is disabled so the failover path
+   * can be exercised with and without chaos injection.
+   */
+  static wrapIfEnabled(
+    provider: MobileMoneyProvider,
+    config: ChaosConfig = getChaosConfigFromEnv(),
+  ): MobileMoneyProvider {
+    const normalized = normalizeConfig(config);
+    return normalized.enabled ? new ChaosMiddleware(provider, normalized) : provider;
+  }
+
+  getConfig(): NormalizedChaosConfig {
+    return { ...this.config };
+  }
+
   private shouldInject(chance: number): boolean {
     return this.config.enabled && Math.random() < chance;
   }
@@ -147,3 +170,132 @@ export class ChaosMiddleware implements MobileMoneyProvider {
     return { status: "unknown" };
   }
 }
+
+export interface FailoverProviderOptions {
+  /** Maximum number of attempts per provider before moving to the next one. */
+  maxAttemptsPerProvider?: number;
+  /** Optional delay (ms) between retries. */
+  retryDelayMs?: number;
+}
+
+/**
+ * Build a failover chain from raw providers, optionally wrapping each with
+ * ChaosMiddleware based on the supplied chaos config (or env defaults).
+ */
+export function buildChaosFailoverProvider(
+  providers: MobileMoneyProvider[],
+  chaosConfig: ChaosConfig = getChaosConfigFromEnv(),
+  options: FailoverProviderOptions = {},
+): FailoverMobileMoneyProvider {
+  const wrapped = providers.map((provider) =>
+    ChaosMiddleware.wrapIfEnabled(provider, chaosConfig),
+  );
+  return new FailoverMobileMoneyProvider(wrapped, options);
+}
+
+export interface FailoverResult<T> {
+  result: T;
+  providerIndex: number;
+  attempts: number;
+}
+
+/**
+ * Provider selection / failover wrapper.
+ *
+ * Iterates over the configured providers in order, retrying transient failures
+ * (thrown errors such as ECONNRESET or 500 error results) and falling back to
+ * the next healthy provider. This is the path integration tests exercise with
+ * ChaosMiddleware-wrapped providers.
+ */
+export class FailoverMobileMoneyProvider implements MobileMoneyProvider {
+  private readonly maxAttemptsPerProvider: number;
+  private readonly retryDelayMs: number;
+
+  constructor(
+    private readonly providers: MobileMoneyProvider[],
+    options: FailoverProviderOptions = {},
+  ) {
+    if (!providers.length) {
+      throw new Error("FailoverMobileMoneyProvider requires at least one provider");
+    }
+    this.maxAttemptsPerProvider = Math.max(1, options.maxAttemptsPerProvider ?? 1);
+    this.retryDelayMs = Math.max(0, options.retryDelayMs ?? 0);
+  }
+
+  private async sleep(ms: number) {
+    if (ms <= 0) return;
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private isFailureResult(value: unknown): boolean {
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      "success" in (value as Record<string, unknown>) &&
+      (value as { success?: unknown }).success === false
+    );
+  }
+
+  private async executeWithFailover<T>(
+    operation: (provider: MobileMoneyProvider) => Promise<T>,
+  ): Promise<FailoverResult<T>> {
+    let attempts = 0;
+    let lastError: unknown;
+
+    for (let providerIndex = 0; providerIndex < this.providers.length; providerIndex++) {
+      const provider = this.providers[providerIndex];
+
+      for (let attempt = 0; attempt < this.maxAttemptsPerProvider; attempt++) {
+        attempts++;
+        try {
+          const result = await operation(provider);
+          if (this.isFailureResult(result)) {
+            lastError = result;
+            if (attempt < this.maxAttemptsPerProvider - 1) {
+              await this.sleep(this.retryDelayMs);
+              continue;
+            }
+            break;
+          }
+          return { result, providerIndex, attempts };
+        } catch (error) {
+          lastError = error;
+          if (attempt < this.maxAttemptsPerProvider - 1) {
+            await this.sleep(this.retryDelayMs);
+            continue;
+          }
+          break;
+        }
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error("All providers failed during failover");
+  }
+
+  async requestPayment(phoneNumber: string, amount: string, requestId?: string) {
+    const { result } = await this.executeWithFailover((provider) =>
+      provider.requestPayment(phoneNumber, amount, requestId),
+    );
+    return result;
+  }
+
+  async sendPayout(phoneNumber: string, amount: string, requestId?: string) {
+    const { result } = await this.executeWithFailover((provider) =>
+      provider.sendPayout(phoneNumber, amount, requestId),
+    );
+    return result;
+  }
+
+  async getTransactionStatus(referenceId: string): Promise<{ status: ProviderTransactionStatus }> {
+    const { result } = await this.executeWithFailover((provider) =>
+      provider.getTransactionStatus
+        ? provider.getTransactionStatus(referenceId)
+        : Promise.resolve({ status: "unknown" as ProviderTransactionStatus }),
+    );
+    return result;
+  }
+}
+
+export default ChaosMiddleware;

@@ -4,6 +4,7 @@ import crypto from "crypto";
 import path from "path";
 import sharp from "sharp";
 import { KYC_DOCUMENT_UPLOAD_LIMITS } from "../config/uploadLimits";
+import logger from "../utils/logger";
 
 /**
  * Allowed file types for KYC documents
@@ -11,20 +12,31 @@ import { KYC_DOCUMENT_UPLOAD_LIMITS } from "../config/uploadLimits";
 const ALLOWED_MIME_TYPES = [...KYC_DOCUMENT_UPLOAD_LIMITS.allowedMimeTypes];
 
 /**
- * Maximum file size for KYC documents (5MB)
+ * Maximum file size for KYC documents (5 MB)
  */
 const MAX_FILE_SIZE = KYC_DOCUMENT_UPLOAD_LIMITS.maxFileSizeBytes;
 
 /**
- * File filter to validate file types
+ * Maximum file size for general uploads (10 MB).
+ * Rejects oversized uploads to protect disk/memory from abuse.
+ */
+const MAX_UPLOAD_FILE_SIZE = 10 * 1024 * 1024;
+
+/**
+ * File filter to validate file types.
+ * Rejects files whose declared MIME type is not in the allowed list so
+ * disallowed uploads never reach memory storage.
  */
 const fileFilter = (
   req: Request,
   file: Express.Multer.File,
   cb: multer.FileFilterCallback,
 ) => {
-  // Accept file at middleware stage; route-level validation returns controlled errors.
-  cb(null, true);
+  if (ALLOWED_MIME_TYPES.includes(file.mimetype)) {
+    cb(null, true);
+  } else {
+    cb(new multer.MulterError("LIMIT_UNEXPECTED_FILE", file.fieldname));
+  }
 };
 
 /**
@@ -66,7 +78,7 @@ export const upload = multer({
   storage,
   fileFilter,
   limits: {
-    fileSize: MAX_FILE_SIZE,
+    fileSize: MAX_UPLOAD_FILE_SIZE,
     files: 10, // Increased to allow multiple standard and custom files per request
     fields: 25,
     fieldSize: 64 * 1024,
@@ -178,7 +190,7 @@ export const optimizeProfileImage = async (
 
     next();
   } catch (error) {
-    console.error("Image optimization error:", error);
+    logger.error({ err: error }, "Image optimization error");
     res.status(500).json({ error: "Failed to optimize image before upload" });
   }
 };

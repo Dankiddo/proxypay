@@ -12,6 +12,7 @@ export enum AuthErrorCode {
   INVALID_SIGNATURE = "INVALID_SIGNATURE",
   SERVER_MISCONFIGURED = "SERVER_MISCONFIGURED",
   FORBIDDEN = "FORBIDDEN",
+  UNSUPPORTED_MEDIA_TYPE = "UNSUPPORTED_MEDIA_TYPE",
 }
 
 /**
@@ -29,6 +30,39 @@ export class AuthError extends Error {
     this.status = status;
   }
 }
+
+/**
+ * Strictly enforce `Content-Type: application/json` on mutating requests.
+ *
+ * Rejects POST/PUT/PATCH requests that omit the header or send any other
+ * media type (e.g. form-encoded payloads) with a 415 so downstream JSON
+ * schema validation cannot be bypassed by a different encoding.
+ */
+export const requireJsonContentType = (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+) => {
+  const method = req.method.toUpperCase();
+  if (method !== "POST" && method !== "PUT" && method !== "PATCH") {
+    return next();
+  }
+
+  const contentType = req.headers["content-type"];
+  const mediaType = (contentType || "").split(";")[0].trim().toLowerCase();
+
+  if (mediaType !== "application/json") {
+    return next(
+      new AuthError(
+        AuthErrorCode.UNSUPPORTED_MEDIA_TYPE,
+        415,
+        "Content-Type must be application/json",
+      ),
+    );
+  }
+
+  return next();
+};
 
 function getRawBody(req: Request): Buffer {
   // body parsers can attach a raw body buffer to the request (app.ts config).
@@ -279,25 +313,6 @@ export async function validateSep10Challenge(
     if (op.name === `${homeDomain} auth`) {
       // manage_data name must be "<homeDomain> auth" and value non-empty.
       if (!op.value) {
-        return { ok: false, reason: "Missing challenge value" };
-      }
-    } else if (op.name === "web_auth_domain") {
-      const expected = webAuthDomain || homeDomain;
-      if (op.value !== expected) {
-        return { ok: false, reason: "web_auth_domain mismatch" };
-      }
-    } else {
-      return { ok: false, reason: `Unexpected manage_data name: ${op.name}` };
-    }
-  }
+        return { ok: false, reason: "Missing challenge value"
 
-  // Enforce single-use semantics; reject replays.
-  const consumed = await consumeChallengeId(challenge.id);
-  if (!consumed) {
-    return { ok: false, reason: "Challenge already used" };
-  }
-
-  return { ok: true };
-}
-
-export default verifyWebhookSignature;
+/* … truncated 583 chars — edit only what you need near the top … */

@@ -5,6 +5,17 @@ import { MTNProvider } from "../../src/services/mobilemoney/providers/mtn";
 jest.mock("axios");
 const mockedAxios = axios as jest.Mocked<typeof axios>;
 
+// Mock the Redis config the same way other suites do, so the MTN token cache
+// never depends on a live connection (Issue #1050).
+jest.mock("../../src/config/redis", () => ({
+  redisClient: {
+    isOpen: false,
+    get: jest.fn(),
+    setEx: jest.fn(),
+    del: jest.fn(),
+  },
+}));
+
 // Mock environment variables
 const originalEnv = process.env;
 
@@ -45,6 +56,44 @@ describe("MTNProvider", () => {
 
       const providerWithoutEnv = new MTNProvider();
       expect(providerWithoutEnv).toBeInstanceOf(MTNProvider);
+    });
+
+    it("defaults to the sandbox host when no environment is configured", () => {
+      delete process.env.MTN_TARGET_ENVIRONMENT;
+      delete process.env.MTN_BASE_URL;
+      process.env.NODE_ENV = "test";
+
+      const sandboxProvider = new MTNProvider();
+
+      expect((sandboxProvider as any).baseUrl).toBe(
+        "https://sandbox.momodeveloper.mtn.com",
+      );
+      expect((sandboxProvider as any).environment).toBe("sandbox");
+    });
+
+    it("never defaults a production deployment to the sandbox host", () => {
+      delete process.env.MTN_TARGET_ENVIRONMENT;
+      delete process.env.MTN_BASE_URL;
+      process.env.NODE_ENV = "production";
+
+      const productionProvider = new MTNProvider();
+
+      expect((productionProvider as any).baseUrl).toBe(
+        "https://momodeveloper.mtn.com",
+      );
+      expect((productionProvider as any).environment).toBe("production");
+    });
+
+    it("honours MTN_TARGET_ENVIRONMENT and MTN_BASE_URL when provided", () => {
+      process.env.MTN_TARGET_ENVIRONMENT = "mtnuganda";
+      process.env.MTN_BASE_URL = "https://proxy.example.com";
+
+      const providerWithEnv = new MTNProvider();
+
+      expect((providerWithEnv as any).baseUrl).toBe(
+        "https://proxy.example.com",
+      );
+      expect((providerWithEnv as any).environment).toBe("mtnuganda");
     });
   });
 
@@ -254,6 +303,87 @@ describe("MTNProvider", () => {
         expect.any(Object),
       );
       expect(result.success).toBe(true);
+    });
+
+    it("should use the currency passed by the caller when provided", async () => {
+      const mockResponse = { data: { referenceId: "test-ref" } };
+      mockedAxios.post.mockResolvedValue(mockResponse);
+
+      await provider.requestPayment(phoneNumber, amount, undefined, "UGX");
+
+      const call = mockedAxios.post.mock.calls[0];
+      expect(call[1]).toEqual(
+        expect.objectContaining({ amount, currency: "UGX" }),
+      );
+    });
+
+    it("should default the currency to EUR when omitted", async () => {
+      const mockResponse = { data: { referenceId: "test-ref" } };
+      mockedAxios.post.mockResolvedValue(mockResponse);
+
+      await provider.requestPayment(phoneNumber, amount);
+
+      const call = mockedAxios.post.mock.calls[0];
+      expect(call[1]).toEqual(
+        expect.objectContaining({ amount, currency: "EUR" }),
+      );
+    });
+  });
+
+  describe("getOperationalBalance", () => {
+    it("preserves a string balance verbatim without parseFloat precision loss", async () => {
+      mockedAxios.post.mockResolvedValue({
+        data: { access_token: "token" },
+      });
+      mockedAxios.get.mockResolvedValue({
+        data: {
+          availableBalance: "9007199254740993.25",
+          currency: "XAF",
+        },
+      });
+
+      const result = await provider.getOperationalBalance();
+
+      expect(result.success).toBe(true);
+      expect(result.data?.availableBalance).toBe("9007199254740993.25");
+      expect(result.data?.currency).toBe("XAF");
+    });
+
+    it("keeps a numeric balance as a number", async () => {
+      mockedAxios.post.mockResolvedValue({
+        data: { access_token: "token" },
+      });
+      mockedAxios.get.mockResolvedValue({
+        data: { availableBalance: 1234.5, currency: "EUR" },
+      });
+
+      const result = await provider.getOperationalBalance();
+
+      expect(result.success).toBe(true);
+      expect(result.data?.availableBalance).toBe(1234.5);
+      expect(result.data?.currency).toBe("EUR");
+    });
+
+    it("rejects genuinely unusable balance responses", async () => {
+      mockedAxios.post.mockResolvedValue({
+        data: { access_token: "token" },
+      });
+      mockedAxios.get.mockResolvedValue({ data: { availableBalance: "" } });
+
+      const emptyStringResult = await provider.getOperationalBalance();
+      expect(emptyStringResult.success).toBe(false);
+
+      mockedAxios.get.mockResolvedValue({ data: {} });
+
+      const missingResult = await provider.getOperationalBalance();
+      expect(missingResult.success).toBe(false);
+
+      mockedAxios.get.mockResolvedValue({
+        data: { availableBalance: Number.NaN },
+      });
+
+      const nanResult = await provider.getOperationalBalance();
+      expect(nanResult.success).toBe(false);
     });
   });
 
@@ -521,6 +651,27 @@ describe("MTNProvider", () => {
       );
     });
 
+    it("sends X-Target-Environment resolved from MTN_TARGET_ENVIRONMENT", async () => {
+      process.env.MTN_TARGET_ENVIRONMENT = "mtnuganda";
+
+      const envProvider = new MTNProvider();
+      const mockResponse = { data: { referenceId: "test-ref" } };
+      mockedAxios.post.mockResolvedValue(mockResponse);
+
+      await envProvider.requestPayment("+256123456789", "1000");
+
+      expect(mockedAxios.post).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(Object),
+        {
+          headers: {
+            "Ocp-Apim-Subscription-Key": "test-subscription-key",
+            "X-Target-Environment": "mtnuganda",
+          },
+        },
+      );
+    });
+
     it("should handle missing subscription key", async () => {
       process.env = {
         ...originalEnv,
@@ -584,6 +735,124 @@ describe("MTNProvider", () => {
       const serverResult = await provider.checkAuth();
       expect(serverResult.success).toBe(false);
       expect(serverResult.invalidCredentials).toBe(false);
+    });
+
+    it("always fetches a fresh token instead of reusing a cached one", async () => {
+      const tokenCalls = () =>
+        mockedAxios.post.mock.calls.filter((call) =>
+          String(call[0]).includes("/collection/token/"),
+        );
+
+      mockedAxios.post.mockImplementation(async (url: string) => {
+        if (String(url).includes("/collection/token/")) {
+          return { data: { access_token: `token-${tokenCalls().length}` } };
+        }
+        if (String(url).includes("/disbursement/v1_0/transfer")) {
+          return { data: { status: "SUCCESSFUL" } };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      // First payout caches the token on this provider instance.
+      await provider.sendPayout("+256123456789", "1000");
+      expect(tokenCalls().length).toBe(1);
+
+      // The watchdog probe must still observe the live token endpoint.
+      const auth = await provider.checkAuth();
+      expect(auth).toEqual({ success: true });
+      expect(tokenCalls().length).toBe(2);
+    });
+  });
+
+  describe("Token caching", () => {
+    it("reuses the cached token for repeated calls within one provider instance", async () => {
+      mockedAxios.post.mockImplementation(async (url: string) => {
+        if (String(url).includes("/collection/token/")) {
+          return { data: { access_token: "cached-token" } };
+        }
+        if (String(url).includes("/disbursement/v1_0/transfer")) {
+          return {
+            data: { status: "SUCCESSFUL", financialTransactionId: "txn" },
+          };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      await provider.sendPayout("+256123456789", "1000");
+      await provider.sendPayout("+256123456789", "2000");
+
+      const tokenCalls = mockedAxios.post.mock.calls.filter((call) =>
+        String(call[0]).includes("/collection/token/"),
+      );
+      const payoutCalls = mockedAxios.post.mock.calls.filter((call) =>
+        String(call[0]).includes("/disbursement/v1_0/transfer"),
+      );
+
+      expect(tokenCalls.length).toBe(1);
+      expect(payoutCalls.length).toBe(2);
+      for (const call of payoutCalls) {
+        expect(call[2]).toEqual(
+          expect.objectContaining({
+            headers: expect.objectContaining({
+              Authorization: "Bearer cached-token",
+            }),
+          }),
+        );
+      }
+    });
+
+    it("shares a single in-flight token fetch across concurrent callers", async () => {
+      let tokenFetches = 0;
+      mockedAxios.post.mockImplementation(async (url: string) => {
+        if (String(url).includes("/collection/token/")) {
+          tokenFetches += 1;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return { data: { access_token: "shared-token" } };
+        }
+        if (String(url).includes("/disbursement/v1_0/transfer")) {
+          return { data: { status: "SUCCESSFUL" } };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      await Promise.all([
+        provider.sendPayout("+256123456789", "1000"),
+        provider.sendPayout("+256123456789", "2000"),
+      ]);
+
+      expect(tokenFetches).toBe(1);
+    });
+
+    it("does not cache a token from a failed fetch", async () => {
+      const authError = { response: { status: 401 } };
+
+      mockedAxios.post.mockImplementation(async (url: string) => {
+        if (String(url).includes("/collection/token/")) {
+          throw authError;
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const failedResult = await provider.sendPayout("+256123456789", "1000");
+      expect(failedResult.success).toBe(false);
+
+      mockedAxios.post.mockImplementation(async (url: string) => {
+        if (String(url).includes("/collection/token/")) {
+          return { data: { access_token: "recovered-token" } };
+        }
+        if (String(url).includes("/disbursement/v1_0/transfer")) {
+          return { data: { status: "SUCCESSFUL" } };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const recoveredResult = await provider.sendPayout("+256123456789", "1000");
+      expect(recoveredResult.success).toBe(true);
+
+      const tokenCalls = mockedAxios.post.mock.calls.filter((call) =>
+        String(call[0]).includes("/collection/token/"),
+      );
+      expect(tokenCalls.length).toBe(2);
     });
   });
 

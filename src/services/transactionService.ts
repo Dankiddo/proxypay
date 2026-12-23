@@ -5,6 +5,18 @@ import logger from "../utils/logger";
 
 export const MIN_WITHDRAWAL_AMOUNT = 1;
 
+function normalizeCurrency(currency: string): string {
+  if (typeof currency !== "string") {
+    throw new Error("Currency is required");
+  }
+
+  const normalizedCurrency = currency.trim().toUpperCase();
+  if (!normalizedCurrency) {
+    throw new Error("Currency is required");
+  }
+  return normalizedCurrency;
+}
+
 export class TransactionService {
   constructor(private txModel: TransactionModel) {}
 
@@ -23,10 +35,19 @@ export class TransactionService {
     destinationAccount?: string;
     [key: string]: any;
   }) {
+    if (!Number.isFinite(payload.amount)) {
+      throw new Error("Amount must be a finite number");
+    }
+
+    if (payload.amount < 0) {
+      throw new Error("Amount cannot be negative");
+    }
+
     if (payload.amount < MIN_WITHDRAWAL_AMOUNT) {
       throw new Error("Amount too small");
     }
 
+    const currency = normalizeCurrency(payload.currency);
     const client = await pool.connect();
 
     try {
@@ -51,7 +72,7 @@ export class TransactionService {
       const feeResult = await this.calculateWithdrawalFeeWithLock(
         client,
         new Decimal(payload.amount),
-        payload.currency,
+        currency,
       );
 
       const fee = feeResult.fee;
@@ -80,25 +101,32 @@ export class TransactionService {
       }
 
       // Create withdrawal transaction
-      const transaction = await this.txModel.createTransaction({
+      const transaction = await this.txModel.create({
         userId: payload.userId,
         amount: payload.amount,
-        currency: payload.currency,
-        type: "WITHDRAWAL",
+        currency,
+        type: "withdraw",
         status: TransactionStatus.Pending,
+        phoneNumber: payload.phoneNumber ?? payload.destinationAccount ?? "",
+        stellarAddress: payload.stellarAddress ?? payload.destinationAccount ?? "",
+        provider: payload.provider || "mtn",
         fee: fee.toNumber(),
         metadata: {
           provider: payload.provider || "mtn",
           destination_account: payload.destinationAccount,
-          currency: payload.currency,
           fee_breakdown: {
             amount: payload.amount,
             fee: fee.toNumber(),
             total: totalDeduction.toNumber(),
           },
           ...payload,
+          currency,
         },
-      });
+      }, client);
+
+      if (!transaction?.id) {
+        throw new Error("Withdrawal transaction was not created");
+      }
 
       // Log to withdrawal ledger
       await client.query(
@@ -110,7 +138,7 @@ export class TransactionService {
           payload.userId,
           payload.amount,
           fee.toNumber(),
-          payload.currency,
+          currency,
           payload.provider || "mtn",
           "pending",
         ],
@@ -155,7 +183,7 @@ export class TransactionService {
   ): Promise<{ fee: Decimal; totalDeduction: Decimal }> {
     const result = await client.query(
       `SELECT fee_fixed, fee_percent FROM fee_configurations
-       WHERE type = 'withdrawal' AND (currency = $1 OR currency = 'ALL')
+       WHERE type = 'withdrawal' AND (UPPER(currency) = $1 OR UPPER(currency) = 'ALL')
        ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`,
       [currency],
     );
@@ -169,6 +197,15 @@ export class TransactionService {
       const config = result.rows[0];
       const fixedFee = new Decimal(config.fee_fixed || "0");
       const percentFee = amount.times(new Decimal(config.fee_percent || "0.01"));
+
+      if (
+        !fixedFee.isFinite() ||
+        !percentFee.isFinite() ||
+        fixedFee.isNegative() ||
+        percentFee.isNegative()
+      ) {
+        throw new Error("Fee configuration values must be finite and non-negative");
+      }
 
       fee = Decimal.max(fixedFee, percentFee);
     }

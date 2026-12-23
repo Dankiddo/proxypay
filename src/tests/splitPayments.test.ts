@@ -6,7 +6,8 @@
  * - SplitPaymentService.createRule() — rule creation with validation
  * - SplitPaymentService.applyRule() — allocation calculation
  * - SplitPaymentService.getSplitSummary() — formatted breakdown
- * - SplitPaymentService.processTransaction()
+ * - SplitPaymentService.processTransaction() — all-or-nothing distribution
+ * - SplitPaymentModel.runInSerializableTransaction() — BEGIN/COMMIT/ROLLBACK/retry
  */
 
 import { SplitPaymentService } from "../services/splitPaymentService";
@@ -23,6 +24,11 @@ import {
 // ---------------------------------------------------------------------------
 
 jest.mock("../models/splitPayment");
+jest.mock("../config/database", () => ({
+  queryRead: jest.fn(),
+  queryWrite: jest.fn(),
+  writePool: { connect: jest.fn() },
+}));
 
 const makeRecipientInput = (overrides: Partial<CreateRecipientInput> = {}): CreateRecipientInput => ({
   recipientType: "merchant",
@@ -94,9 +100,13 @@ describe("SplitPaymentService", () => {
   let service: SplitPaymentService;
   let mockModel: jest.Mocked<SplitPaymentModel>;
 
+  const txClient = { query: jest.fn() };
+
   beforeEach(() => {
     jest.clearAllMocks();
     mockModel = new SplitPaymentModel() as jest.Mocked<SplitPaymentModel>;
+    // Run the unit of work directly against a fake transaction client.
+    mockModel.runInSerializableTransaction = jest.fn((fn: any) => fn(txClient)) as any;
     service = new SplitPaymentService(mockModel);
   });
 
@@ -211,7 +221,8 @@ describe("SplitPaymentService", () => {
 
       const result = await service.applyRule("tx-001", "rule-001", 10000, "XAF");
 
-      expect(mockModel.findRuleById).toHaveBeenCalledWith("rule-001");
+      expect(mockModel.runInSerializableTransaction).toHaveBeenCalledTimes(1);
+      expect(mockModel.findRuleById).toHaveBeenCalledWith("rule-001", txClient);
       // 70% of 10000 = 7000, 30% of 10000 = 3000
       const createCall = (mockModel.createLedgerEntries as jest.Mock).mock.calls[0];
       const allocations = createCall[2]; // third arg
@@ -309,8 +320,145 @@ describe("SplitPaymentService", () => {
       await service.processTransaction("tx-001", "rule-001", 10000, "XAF");
 
       expect(mockModel.updateLedgerEntryStatus).toHaveBeenCalledTimes(entries.length);
-      expect(mockModel.updateLedgerEntryStatus).toHaveBeenCalledWith("l1", "processing");
-      expect(mockModel.updateLedgerEntryStatus).toHaveBeenCalledWith("l2", "processing");
+      expect(mockModel.updateLedgerEntryStatus).toHaveBeenCalledWith("l1", "processing", undefined, txClient);
+      expect(mockModel.updateLedgerEntryStatus).toHaveBeenCalledWith("l2", "processing", undefined, txClient);
     });
+
+    it("runs inserts and every recipient update inside one serializable transaction", async () => {
+      const entries = [makeLedgerEntry({ id: "l1" }), makeLedgerEntry({ id: "l2" })];
+      mockModel.findRuleById = jest.fn().mockResolvedValue(makeRule());
+      mockModel.createLedgerEntries = jest.fn().mockResolvedValue(entries);
+      mockModel.updateLedgerEntryStatus = jest
+        .fn()
+        .mockImplementation(async (id: string) => ({ ...entries[0], id, status: "processing" }));
+
+      await service.processTransaction("tx-001", "rule-001", 10000, "XAF");
+
+      expect(mockModel.runInSerializableTransaction).toHaveBeenCalledTimes(1);
+      expect((mockModel.createLedgerEntries as jest.Mock).mock.calls[0][3]).toBe(txClient);
+      for (const call of (mockModel.updateLedgerEntryStatus as jest.Mock).mock.calls) {
+        expect(call[3]).toBe(txClient);
+      }
+    });
+
+    it("propagates a mid-split recipient failure so the whole transaction rolls back", async () => {
+      const entries = [
+        makeLedgerEntry({ id: "l1", recipientId: "m1" }),
+        makeLedgerEntry({ id: "l2", recipientId: "m2" }),
+        makeLedgerEntry({ id: "l3", recipientId: "m3" }),
+      ];
+      mockModel.findRuleById = jest.fn().mockResolvedValue(makeRule());
+      mockModel.createLedgerEntries = jest.fn().mockResolvedValue(entries);
+      const lockErr = Object.assign(new Error("could not obtain lock on row"), { code: "55P03" });
+      mockModel.updateLedgerEntryStatus = jest
+        .fn()
+        .mockResolvedValueOnce({ ...entries[0], status: "processing" })
+        .mockRejectedValueOnce(lockErr);
+
+      await expect(
+        service.processTransaction("tx-001", "rule-001", 10000, "XAF"),
+      ).rejects.toBe(lockErr);
+
+      // Stops at the failing recipient; the error reaches the transaction runner.
+      expect(mockModel.updateLedgerEntryStatus).toHaveBeenCalledTimes(2);
+    });
+
+    it("aborts when a recipient's ledger entry cannot be updated", async () => {
+      const entries = [makeLedgerEntry({ id: "l1" }), makeLedgerEntry({ id: "l2", recipientId: "m2" })];
+      mockModel.findRuleById = jest.fn().mockResolvedValue(makeRule());
+      mockModel.createLedgerEntries = jest.fn().mockResolvedValue(entries);
+      mockModel.updateLedgerEntryStatus = jest
+        .fn()
+        .mockResolvedValueOnce({ ...entries[0], status: "processing" })
+        .mockResolvedValueOnce(null);
+
+      await expect(
+        service.processTransaction("tx-001", "rule-001", 10000, "XAF"),
+      ).rejects.toThrow(/aborted.*l2.*No recipients were credited/);
+    });
+
+    it("rejects non-positive amounts before opening a transaction", async () => {
+      await expect(service.processTransaction("tx-001", "rule-001", 0, "XAF")).rejects.toThrow();
+      expect(mockModel.runInSerializableTransaction).not.toHaveBeenCalled();
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SplitPaymentModel.runInSerializableTransaction
+// ---------------------------------------------------------------------------
+
+describe("SplitPaymentModel.runInSerializableTransaction", () => {
+  const { SplitPaymentModel: RealModel } = jest.requireActual("../models/splitPayment");
+  const { writePool } = jest.requireMock("../config/database");
+
+  let client: { query: jest.Mock; release: jest.Mock };
+
+  beforeEach(() => {
+    client = { query: jest.fn().mockResolvedValue({ rows: [] }), release: jest.fn() };
+    writePool.connect = jest.fn().mockResolvedValue(client);
+  });
+
+  const statements = () => client.query.mock.calls.map((c) => c[0]);
+
+  it("begins SERIALIZABLE, commits on success and releases the client", async () => {
+    const model = new RealModel();
+    const result = await model.runInSerializableTransaction(async (tx: any) => {
+      await tx.query("UPDATE x", []);
+      return "ok";
+    });
+
+    expect(result).toBe("ok");
+    expect(statements()).toEqual(["BEGIN ISOLATION LEVEL SERIALIZABLE", "UPDATE x", "COMMIT"]);
+    expect(client.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("rolls back every update when one recipient update fails", async () => {
+    const model = new RealModel();
+    const boom = new Error("recipient account locked");
+
+    await expect(
+      model.runInSerializableTransaction(async (tx: any) => {
+        await tx.query("UPDATE recipient 1", []);
+        throw boom;
+      }),
+    ).rejects.toBe(boom);
+
+    expect(statements()).toEqual([
+      "BEGIN ISOLATION LEVEL SERIALIZABLE",
+      "UPDATE recipient 1",
+      "ROLLBACK",
+    ]);
+    expect(statements()).not.toContain("COMMIT");
+    expect(client.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries the whole unit of work on serialization failure (40001)", async () => {
+    const model = new RealModel();
+    const serializationErr = Object.assign(new Error("could not serialize"), { code: "40001" });
+    const fn = jest.fn().mockRejectedValueOnce(serializationErr).mockResolvedValueOnce("done");
+
+    await expect(model.runInSerializableTransaction(fn)).resolves.toBe("done");
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(statements().filter((s: string) => s === "ROLLBACK")).toHaveLength(1);
+    expect(statements().filter((s: string) => s === "COMMIT")).toHaveLength(1);
+  });
+
+  it("gives up after the maximum number of serialization retries", async () => {
+    const model = new RealModel();
+    const serializationErr = Object.assign(new Error("could not serialize"), { code: "40001" });
+    const fn = jest.fn().mockRejectedValue(serializationErr);
+
+    await expect(model.runInSerializableTransaction(fn)).rejects.toBe(serializationErr);
+    expect(fn).toHaveBeenCalledTimes(3);
+    expect(statements()).not.toContain("COMMIT");
+  });
+
+  it("does not retry non-serialization errors", async () => {
+    const model = new RealModel();
+    const fn = jest.fn().mockRejectedValue(new Error("constraint violation"));
+
+    await expect(model.runInSerializableTransaction(fn)).rejects.toThrow("constraint violation");
+    expect(fn).toHaveBeenCalledTimes(1);
   });
 });

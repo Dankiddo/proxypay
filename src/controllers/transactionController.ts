@@ -639,43 +639,43 @@ async function processTransactionRequest(
       });
     }
 
-    // Check mandatory 2FA for withdrawals
+    // Require 2FA for every withdrawal.
     if (type === "withdraw") {
-      const requires2FA =
-        await twoFactorWithdrawalService.requires2FAForWithdrawal(userId);
-      if (requires2FA) {
-        const twoFactorToken =
-          req.body.twoFactorToken || (req.headers["x-2fa-token"] as string);
-        const backupCode = req.body.backupCode;
+      if ((req as any).user?.id !== userId) {
+        return res.status(403).json({
+          error: "Withdrawals must be made for the authenticated account",
+        });
+      }
 
-        if (!twoFactorToken && !backupCode) {
-          throw createError(
-            ERROR_CODES.INVALID_CREDENTIALS,
+      const twoFactorToken =
+        typeof req.body.twoFactorToken === "string"
+          ? req.body.twoFactorToken
+          : req.get("x-2fa-token");
+      const backupCode =
+        typeof req.body.backupCode === "string"
+          ? req.body.backupCode
+          : undefined;
+
+      if (!twoFactorToken && !backupCode) {
+        return res.status(401).json({
+          code: "TWO_FACTOR_REQUIRED",
+          error:
             "This account requires 2FA verification for all withdrawals. Please provide a TOTP token or backup code.",
-            {
-              code: "TWO_FACTOR_REQUIRED",
-              error: "2FA verification required for withdrawal",
-            },
-          );
-        }
+        });
+      }
 
-        const verificationResult =
-          await twoFactorWithdrawalService.verifyWithdrawal2FA({
-            userId,
-            token: twoFactorToken,
-            backupCode,
-          });
+      const verificationResult =
+        await twoFactorWithdrawalService.verifyHighRiskOperation2FA({
+          userId,
+          token: twoFactorToken,
+          backupCode,
+        });
 
-        if (!verificationResult.success) {
-          throw createError(
-            ERROR_CODES.UNAUTHORIZED,
-            verificationResult.error || "Invalid 2FA token or backup code",
-            {
-              error: "2FA verification failed",
-              code: "TWO_FACTOR_INVALID",
-            },
-          );
-        }
+      if (!verificationResult.success) {
+        return res.status(401).json({
+          error: verificationResult.error || "Invalid 2FA token or backup code",
+          code: "TWO_FACTOR_INVALID",
+        });
       }
     }
 

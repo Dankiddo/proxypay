@@ -70,6 +70,38 @@ function getApiKey(req: Request): string | null {
   return (req.headers["x-api-key"] as string) || null;
 }
 
+// ─── Distributed Counter (Redis INCR + EX) ────────────────────────────────────
+
+interface DistributedCounterResult {
+  count: number;
+  ttlSeconds: number;
+}
+
+/**
+ * Atomically increment the shared rate-limit counter in Redis and ensure the
+ * key expires after `duration` seconds. Because the counter lives in Redis,
+ * every server instance observes the same value for a given client key.
+ */
+async function incrementDistributedCounter(
+  redisKey: string,
+  durationSeconds: number,
+): Promise<DistributedCounterResult> {
+  const count = Number(
+    await redisClient.sendCommand(["INCR", redisKey]),
+  );
+
+  // Set the expiry only when the key is first created so the window is fixed
+  // from the first request rather than sliding on every hit.
+  if (count === 1) {
+    await redisClient.sendCommand(["EXPIRE", redisKey, String(durationSeconds)]);
+  }
+
+  const ttl = Number(await redisClient.sendCommand(["TTL", redisKey]));
+  const ttlSeconds = ttl > 0 ? ttl : durationSeconds;
+
+  return { count, ttlSeconds };
+}
+
 // ─── Rate Limit Usage Tracking ────────────────────────────────────────────────
 
 export interface RateLimitUsage {
@@ -104,7 +136,7 @@ export async function getRateLimitUsage(
       ? new Date(Date.now() + ttlMs).toISOString()
       : new Date(Date.now() + config.duration * 1000).toISOString();
 
-    // Get current usage from the sorted set count
+    // Get current usage from the shared Redis counter
     const intRes = await redisClient.sendCommand([
       "GET",
       `${config.keyPrefix}:${key}`,
@@ -172,72 +204,104 @@ export async function rateLimitMiddleware(req: Request, res: Response, next: Nex
     : userId
       ? `${tier}:${userId}`
       : `${tier}:ip:${ip}`;
-  const limiter = getLimiter(tier);
+  const config = TIER_CONFIGS[tier];
+  const redisKey = `${config.keyPrefix}:${key}`;
 
   try {
-    await limiter.consume(key);
+    const { count, ttlSeconds } = await incrementDistributedCounter(
+      redisKey,
+      config.duration,
+    );
 
-    res.set("X-RateLimit-Limit", String(TIER_CONFIGS[tier].points));
-    res.set("X-RateLimit-Remaining", String(Math.max(0, TIER_CONFIGS[tier].points - 1)));
+    if (count > config.points) {
+      const retrySecs = ttlSeconds || 1;
+
+      if (QUEUE_ENABLED) {
+        const queueKey = `queue:${key}`;
+        const queue = requestQueues.get(queueKey) || [];
+
+        if (queue.length < QUEUE_MAX_SIZE) {
+          return new Promise<void>((resolve, reject) => {
+            queue.push({ req, res, next, resolve, reject, enqueuedAt: Date.now() });
+            requestQueues.set(queueKey, queue);
+
+            const timer = setTimeout(() => {
+              const idx = queue.findIndex((q) => q.resolve === resolve);
+              if (idx !== -1) queue.splice(idx, 1);
+              reject(new Error("Queue timeout"));
+            }, QUEUE_TIMEOUT_MS);
+
+            resolve.then(() => {
+              clearTimeout(timer);
+              processQueue(queueKey);
+              rateLimitMiddleware(req, res, next);
+            }).catch(() => {
+              clearTimeout(timer);
+              res.status(429).json({
+                error: "Too Many Requests",
+                message: `Rate limit exceeded for ${tier} tier. Queue full or timed out.`,
+                tier,
+                limit: config.points,
+                windowSeconds: config.duration,
+              });
+            });
+          });
+        }
+      }
+
+      res.set("Retry-After", String(retrySecs));
+      res.set("X-RateLimit-Limit", String(config.points));
+      res.set("X-RateLimit-Remaining", "0");
+      res.set("X-RateLimit-Tier", tier);
+
+      // #648: standard RateLimit-* headers on the rejection path too, so a
+      // client can read the reset without parsing the JSON body.
+      setStandardRateLimitHeaders(res, {
+        limit: config.points,
+        remaining: 0,
+        resetEpochSeconds: toResetEpochSeconds(Date.now() + retrySecs * 1000),
+      });
+
+      res.status(429).json({
+        error: "Too Many Requests",
+        message: `Rate limit exceeded for ${tier} tier. Try again in ${retrySecs} seconds.`,
+        tier,
+        limit: config.points,
+        windowSeconds: config.duration,
+      });
+      return;
+    }
+
+    const remaining = Math.max(0, config.points - count);
+
+    res.set("X-RateLimit-Limit", String(config.points));
+    res.set("X-RateLimit-Remaining", String(remaining));
     res.set("X-RateLimit-Tier", tier);
 
     // #648: standard RateLimit-* headers. The limiter key lives for
     // `duration` seconds from the first request in the window, so that is the
     // point at which the full allowance becomes available again.
     setStandardRateLimitHeaders(res, {
-      limit: TIER_CONFIGS[tier].points,
-      remaining: Math.max(0, TIER_CONFIGS[tier].points - 1),
+      limit: config.points,
+      remaining,
       resetEpochSeconds: toResetEpochSeconds(
-        Date.now() + TIER_CONFIGS[tier].duration * 1000,
+        Date.now() + ttlSeconds * 1000,
       ),
     });
 
     next();
   } catch (rejRes) {
-    const retrySecs = Math.round(rejRes.msBeforeNext / 1000) || 1;
-
-    if (QUEUE_ENABLED) {
-      const queueKey = `queue:${key}`;
-      const queue = requestQueues.get(queueKey) || [];
-
-      if (queue.length < QUEUE_MAX_SIZE) {
-        return new Promise<void>((resolve, reject) => {
-          queue.push({ req, res, next, resolve, reject, enqueuedAt: Date.now() });
-          requestQueues.set(queueKey, queue);
-
-          const timer = setTimeout(() => {
-            const idx = queue.findIndex((q) => q.resolve === resolve);
-            if (idx !== -1) queue.splice(idx, 1);
-            reject(new Error("Queue timeout"));
-          }, QUEUE_TIMEOUT_MS);
-
-          resolve.then(() => {
-            clearTimeout(timer);
-            processQueue(queueKey);
-            rateLimitMiddleware(req, res, next);
-          }).catch(() => {
-            clearTimeout(timer);
-            res.status(429).json({
-              error: "Too Many Requests",
-              message: `Rate limit exceeded for ${tier} tier. Queue full or timed out.`,
-              tier,
-              limit: TIER_CONFIGS[tier].points,
-              windowSeconds: TIER_CONFIGS[tier].duration,
-            });
-          });
-        });
-      }
-    }
+    const retrySecs = Math.round((rejRes as any)?.msBeforeNext / 1000) || 1;
 
     res.set("Retry-After", String(retrySecs));
-    res.set("X-RateLimit-Limit", String(TIER_CONFIGS[tier].points));
+    res.set("X-RateLimit-Limit", String(config.points));
     res.set("X-RateLimit-Remaining", "0");
     res.set("X-RateLimit-Tier", tier);
 
     // #648: standard RateLimit-* headers on the rejection path too, so a
     // client can read the reset without parsing the JSON body.
     setStandardRateLimitHeaders(res, {
-      limit: TIER_CONFIGS[tier].points,
+      limit: config.points,
       remaining: 0,
       resetEpochSeconds: toResetEpochSeconds(Date.now() + retrySecs * 1000),
     });
@@ -246,8 +310,8 @@ export async function rateLimitMiddleware(req: Request, res: Response, next: Nex
       error: "Too Many Requests",
       message: `Rate limit exceeded for ${tier} tier. Try again in ${retrySecs} seconds.`,
       tier,
-      limit: TIER_CONFIGS[tier].points,
-      windowSeconds: TIER_CONFIGS[tier].duration,
+      limit: config.points,
+      windowSeconds: config.duration,
     });
   }
 }

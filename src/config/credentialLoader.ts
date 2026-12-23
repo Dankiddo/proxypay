@@ -17,8 +17,292 @@
  */
 
 import { env } from './env';
+import { getSecret, onSecretsRefreshed } from './secretManager';
 
 export type EnvironmentType = 'production' | 'staging' | 'development' | 'test';
+
+export type DatabaseAuthMode = 'secret-manager' | 'iam';
+
+export interface DatabaseCredentials {
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  /** Present when authMode is 'secret-manager'. */
+  password?: string;
+  /** Present when authMode is 'iam'. Short-lived IAM auth token. */
+  iamToken?: string;
+  authMode: DatabaseAuthMode;
+  /** When the credentials (or IAM token) expire and must be refreshed. */
+  expiresAt?: Date;
+}
+
+export interface DatabaseCredentialProvider {
+  /** Fetch fresh database credentials from the backing store. */
+  fetchCredentials(environment: EnvironmentType): Promise<DatabaseCredentials>;
+}
+
+export interface DatabaseCredentialLoaderOptions {
+  /** Custom provider (e.g. AWS Secrets Manager, Vault). Defaults to env-based provider. */
+  provider?: DatabaseCredentialProvider;
+  /** Force a specific auth mode. Defaults to DB_AUTH_MODE env var or 'secret-manager'. */
+  authMode?: DatabaseAuthMode;
+  /** Cache TTL in milliseconds for secret-manager credentials. Defaults to 5 minutes. */
+  cacheTtlMs?: number;
+  /** Refresh IAM tokens this many ms before expiry. Defaults to 60 seconds. */
+  iamRefreshBufferMs?: number;
+}
+
+const DEFAULT_DB_CACHE_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_IAM_REFRESH_BUFFER_MS = 60 * 1000;
+const DEFAULT_IAM_TOKEN_TTL_MS = 15 * 60 * 1000;
+
+let cachedDatabaseCredentials: DatabaseCredentials | null = null;
+let cachedDatabaseCredentialsEnvironment: EnvironmentType | null = null;
+let inFlightDatabaseLoad: Promise<DatabaseCredentials> | null = null;
+
+/**
+ * Resolve the configured database auth mode.
+ */
+export function resolveDatabaseAuthMode(
+  environment: EnvironmentType = (process.env.NODE_ENV as EnvironmentType) || 'development',
+  override?: DatabaseAuthMode
+): DatabaseAuthMode {
+  if (override) return override;
+  const configured = (process.env.DB_AUTH_MODE || '').toLowerCase();
+  if (configured === 'iam') return 'iam';
+  if (configured === 'secret-manager' || configured === 'secretsmanager' || configured === 'secrets') {
+    return 'secret-manager';
+  }
+  // Production defaults to IAM when no password is configured, otherwise secret manager.
+  if (environment === 'production' && !isValidCredential(process.env.DB_PASSWORD)) {
+    return 'iam';
+  }
+  return 'secret-manager';
+}
+
+/**
+ * Default provider that reads database credentials from the secret manager
+ * (via a pluggable secret resolver) or, as a last resort, from environment
+ * variables. Environment variables are only used outside production.
+ */
+const defaultDatabaseCredentialProvider: DatabaseCredentialProvider = {
+  async fetchCredentials(environment: EnvironmentType): Promise<DatabaseCredentials> {
+    const authMode = resolveDatabaseAuthMode(environment);
+    const host = process.env.DB_HOST;
+    const portRaw = process.env.DB_PORT;
+    const database = process.env.DB_NAME || process.env.DB_DATABASE;
+    const username = process.env.DB_USER || process.env.DB_USERNAME;
+
+    if (!isValidCredential(host) || !isValidCredential(database) || !isValidCredential(username)) {
+      throw new Error(
+        `Database connection details are missing for ${environment} environment. ` +
+        `Provide them via the secret manager (DB_HOST, DB_PORT, DB_NAME, DB_USER).`
+      );
+    }
+
+    const port = portRaw ? Number(portRaw) : 5432;
+    if (!Number.isFinite(port) || port <= 0) {
+      throw new Error(`Invalid DB_PORT value for ${environment} environment.`);
+    }
+
+    if (authMode === 'iam') {
+      const token = await generateIamAuthToken({ host, port, username, environment });
+      return {
+        host,
+        port,
+        database,
+        username,
+        iamToken: token,
+        authMode: 'iam',
+        expiresAt: new Date(Date.now() + DEFAULT_IAM_TOKEN_TTL_MS),
+      };
+    }
+
+    const password = process.env.DB_PASSWORD;
+    if (!isValidCredential(password)) {
+      throw new Error(
+        `Database password is missing for ${environment} environment. ` +
+        `Store it in the secret manager or enable IAM authentication (DB_AUTH_MODE=iam).`
+      );
+    }
+    if (environment === 'production' && isMockCredential(password)) {
+      throw new Error('Mock database passwords are not allowed in production environment.');
+    }
+
+    return {
+      host,
+      port,
+      database,
+      username,
+      password,
+      authMode: 'secret-manager',
+    };
+  },
+};
+
+/**
+ * Generate a short-lived IAM authentication token for the database.
+ * In production this should call the cloud provider's IAM signer
+ * (e.g. AWS RDS `generate-db-auth-token`). A pluggable hook is exposed
+ * via `setIamTokenGenerator` for testing or custom providers.
+ */
+let iamTokenGenerator: (params: {
+  host: string;
+  port: number;
+  username: string;
+  environment: EnvironmentType;
+}) => Promise<string> = async ({ host, port, username }) => {
+  throw new Error(
+    `IAM database authentication is enabled but no IAM token generator is configured ` +
+    `(host=${host}, port=${port}, user=${username}). Configure an IAM signer at startup.`
+  );
+};
+
+export function setIamTokenGenerator(
+  generator: (params: {
+    host: string;
+    port: number;
+    username: string;
+    environment: EnvironmentType;
+  }) => Promise<string>
+): void {
+  iamTokenGenerator = generator;
+}
+
+async function generateIamAuthToken(params: {
+  host: string;
+  port: number;
+  username: string;
+  environment: EnvironmentType;
+}): Promise<string> {
+  const token = await iamTokenGenerator(params);
+  if (!isValidCredential(token)) {
+    throw new Error('IAM token generator returned an empty token.');
+  }
+  return token;
+}
+
+function isDatabaseCredentialExpired(
+  creds: DatabaseCredentials,
+  bufferMs: number
+): boolean {
+  if (!creds.expiresAt) return false;
+  return creds.expiresAt.getTime() - bufferMs <= Date.now();
+}
+
+/**
+ * Load database credentials at runtime, with caching and rotation support.
+ * Credentials are refreshed when the cache expires or when IAM tokens are
+ * close to expiring.
+ */
+export async function loadDatabaseCredentials(
+  environment: EnvironmentType = (process.env.NODE_ENV as EnvironmentType) || 'development',
+  options: DatabaseCredentialLoaderOptions = {}
+): Promise<DatabaseCredentials> {
+  const provider = options.provider ?? defaultDatabaseCredentialProvider;
+  const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_DB_CACHE_TTL_MS;
+  const iamRefreshBufferMs = options.iamRefreshBufferMs ?? DEFAULT_IAM_REFRESH_BUFFER_MS;
+
+  const cacheValid =
+    cachedDatabaseCredentials !== null &&
+    cachedDatabaseCredentialsEnvironment === environment &&
+    !isDatabaseCredentialExpired(cachedDatabaseCredentials, iamRefreshBufferMs) &&
+    (cachedDatabaseCredentials.authMode === 'iam' ||
+      Date.now() - (cachedDatabaseCredentials.expiresAt?.getTime() ?? 0) < cacheTtlMs);
+
+  if (cacheValid && cachedDatabaseCredentials) {
+    return cachedDatabaseCredentials;
+  }
+
+  if (inFlightDatabaseLoad) {
+    return inFlightDatabaseLoad;
+  }
+
+  inFlightDatabaseLoad = (async () => {
+    const creds = await provider.fetchCredentials(environment);
+    validateDatabaseCredentials(creds, environment);
+    if (creds.authMode === 'secret-manager' && !creds.expiresAt) {
+      creds.expiresAt = new Date(Date.now() + cacheTtlMs);
+    }
+    cachedDatabaseCredentials = creds;
+    cachedDatabaseCredentialsEnvironment = environment;
+    return creds;
+  })();
+
+  try {
+    return await inFlightDatabaseLoad;
+  } finally {
+    inFlightDatabaseLoad = null;
+  }
+}
+
+/**
+ * Invalidate cached database credentials (e.g. after rotation).
+ */
+export function invalidateDatabaseCredentials(): void {
+  cachedDatabaseCredentials = null;
+  cachedDatabaseCredentialsEnvironment = null;
+}
+
+/**
+ * Validate database credentials for the given environment.
+ */
+export function validateDatabaseCredentials(
+  creds: DatabaseCredentials,
+  environment: EnvironmentType = (process.env.NODE_ENV as EnvironmentType) || 'development'
+): void {
+  const requirements = ENVIRONMENT_REQUIREMENTS[environment];
+
+  if (!isValidCredential(creds.host)) {
+    throw new Error(`Database host is missing for ${environment} environment.`);
+  }
+  if (!isValidCredential(creds.database)) {
+    throw new Error(`Database name is missing for ${environment} environment.`);
+  }
+  if (!isValidCredential(creds.username)) {
+    throw new Error(`Database username is missing for ${environment} environment.`);
+  }
+  if (!Number.isFinite(creds.port) || creds.port <= 0) {
+    throw new Error(`Database port is invalid for ${environment} environment.`);
+  }
+
+  if (creds.authMode === 'iam') {
+    if (!isValidCredential(creds.iamToken)) {
+      throw new Error(`IAM auth token is missing for ${environment} environment.`);
+    }
+    return;
+  }
+
+  if (!isValidCredential(creds.password)) {
+    throw new Error(`Database password is missing for ${environment} environment.`);
+  }
+
+  if (isMockCredential(creds.password!) && !requirements.allowMock) {
+    throw new Error(
+      `Mock database credentials are not allowed in ${environment} environment. ` +
+      `${requirements.description}`
+    );
+  }
+}
+
+/**
+ * Get a safe, redacted representation of database credentials for logging.
+ */
+export function getDatabaseCredentialsSummary(
+  creds: DatabaseCredentials
+): Record<string, unknown> {
+  return {
+    host: creds.host,
+    port: creds.port,
+    database: creds.database,
+    username: creds.username,
+    authMode: creds.authMode,
+    hasPassword: Boolean(creds.password),
+    hasIamToken: Boolean(creds.iamToken),
+    expiresAt: creds.expiresAt ? creds.expiresAt.toISOString() : undefined,
+  };
+}
 
 export interface ProviderCredentials {
   apiKey: string;
@@ -100,12 +384,14 @@ export function loadProviderCredentials(
 ): ProviderCredentials | null {
   const requirements = ENVIRONMENT_REQUIREMENTS[environment];
   
-  // Environment variable names follow pattern: {PROVIDER}_API_KEY, {PROVIDER}_API_SECRET, etc.
+  // Secret names follow pattern: {PROVIDER}_API_KEY, {PROVIDER}_API_SECRET, etc.
+  // Values are resolved through the secret manager so rotated secrets are picked up
+  // on the next reload without a redeploy.
   const prefix = provider.toUpperCase();
-  const apiKey = process.env[`${prefix}_API_KEY`];
-  const apiSecret = process.env[`${prefix}_API_SECRET`];
-  const callbackSecret = process.env[`${prefix}_CALLBACK_SECRET`];
-  const baseUrl = process.env[`${prefix}_BASE_URL`];
+  const apiKey = getSecret(`${prefix}_API_KEY`);
+  const apiSecret = getSecret(`${prefix}_API_SECRET`);
+  const callbackSecret = getSecret(`${prefix}_CALLBACK_SECRET`);
+  const baseUrl = getSecret(`${prefix}_BASE_URL`);
 
   // Check if credentials are provided
   const hasApiKey = isValidCredential(apiKey);
@@ -229,4 +515,51 @@ export function getCredentialsSummary(
     airtel: credentials.airtel ? { loaded: true, baseUrl: credentials.airtel.baseUrl } : undefined,
     orange: credentials.orange ? { loaded: true, baseUrl: credentials.orange.baseUrl } : undefined,
   };
+}
+
+/**
+ * Cached credentials for the current environment, refreshed when the secret
+ * manager signals that secrets have been rotated.
+ */
+let cachedCredentials: LoadedCredentials | null = null;
+
+/**
+ * Return the most recently loaded credentials, loading them on first access.
+ */
+export function getCachedCredentials(
+  environment: EnvironmentType = (process.env.NODE_ENV as EnvironmentType) || 'development'
+): LoadedCredentials {
+  if (!cachedCredentials || cachedCredentials.environment !== environment) {
+    cachedCredentials = loadAllProviderCredentials(environment);
+  }
+  return cachedCredentials;
+}
+
+/**
+ * Re-run credential loading (e.g. after a secret rotation) without restarting.
+ */
+export function reloadProviderCredentials(
+  environment: EnvironmentType = (process.env.NODE_ENV as EnvironmentType) || 'development'
+): LoadedCredentials {
+  cachedCredentials = loadAllProviderCredentials(environment);
+  return cachedCredentials;
+}
+
+/**
+ * Subscribe to secret manager refresh events so rotated secrets are picked up
+ * automatically. Returns an unsubscribe function.
+ */
+export function registerCredentialReloadHook(
+  environment: EnvironmentType = (process.env.NODE_ENV as EnvironmentType) || 'development'
+): () => void {
+  return onSecretsRefreshed(() => {
+    try {
+      reloadProviderCredentials(environment);
+    } catch (error) {
+      console.error('Failed to reload provider credentials after secret refresh:', {
+        error: error instanceof Error ? error.message : String(error),
+        environment,
+      });
+    }
+  });
 }

@@ -33,7 +33,7 @@ export async function runReconciliationJob() {
       await reconService.runReconciliation(provider, yesterday, csvBuffer, `${provider}_recon_${yesterday.toISOString().split('T')[0]}.csv`);
       
     } catch (error) {
-      logger.error(error, `[reconciliation-job] Failed for ${provider}`);
+      logger.error({ error, stack: (error as Error).stack, provider }, `[reconciliation-job] Failed for ${provider}`);
       // We don't throw here to allow other providers to be processed
     }
   }

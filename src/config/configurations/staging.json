@@ -8,5 +8,28 @@
   },
   "logging": {
     "enableSlowQueryLogging": false
+  },
+  "rateLimits": {
+    "windowMs": 60000,
+    "maxRequests": 100,
+    "sensitiveOperations": {
+      "windowMs": 60000,
+      "maxRequests": 20
+    }
+  },
+  "security": {
+    "requireHttps": true,
+    "enableCors": true,
+    "allowedOrigins": ["${STAGING_FRONTEND_URL}"],
+    "enableHelmet": true,
+    "enableRateLimit": true,
+    "jwtExpiry": "1h",
+    "enableCsrfProtection": true
+  },
+  "featureFlags": {
+    "enableDebugEndpoints": false,
+    "enableVerboseErrors": false,
+    "enableMockData": false,
+    "enableExperimentalFeatures": true
   }
 }

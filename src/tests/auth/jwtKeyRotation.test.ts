@@ -30,7 +30,9 @@ let savedEnv: Record<string, string | undefined> = {};
 const ROTATION_KEYS = [
   "JWT_SECRET", "JWT_KEY_ID",
   "JWT_PREVIOUS_SECRET", "JWT_PREVIOUS_KEY_ID", "JWT_PREVIOUS_KEY_ISSUED_AT",
+  "JWT_ISSUER", "JWT_AUDIENCE",
 ];
+const CLAIM_OPTIONS = { issuer: "proxypay", audience: "proxypay" };
 
 function saveEnv() {
   for (const k of ROTATION_KEYS) savedEnv[k] = process.env[k];
@@ -122,6 +124,8 @@ describe("findKeyById()", () => {
   beforeEach(() => {
     process.env.JWT_SECRET = "active-secret-32chars-xxxxxxxxxx";
     process.env.JWT_KEY_ID = "v2";
+    process.env.JWT_ISSUER = CLAIM_OPTIONS.issuer;
+    process.env.JWT_AUDIENCE = CLAIM_OPTIONS.audience;
     delete process.env.JWT_PREVIOUS_SECRET;
     delete process.env.JWT_PREVIOUS_KEY_ID;
     delete process.env.JWT_PREVIOUS_KEY_ISSUED_AT;
@@ -165,6 +169,8 @@ describe("verifyToken() with key rotation", () => {
   beforeEach(() => {
     process.env.JWT_SECRET = ACTIVE_SECRET;
     process.env.JWT_KEY_ID = "v2";
+    process.env.JWT_ISSUER = CLAIM_OPTIONS.issuer;
+    process.env.JWT_AUDIENCE = CLAIM_OPTIONS.audience;
     delete process.env.JWT_PREVIOUS_SECRET;
     delete process.env.JWT_PREVIOUS_KEY_ID;
     delete process.env.JWT_PREVIOUS_KEY_ISSUED_AT;
@@ -178,7 +184,11 @@ describe("verifyToken() with key rotation", () => {
 
   it("accepts a token signed with the previous key during grace period", () => {
     // Generate a token using the OLD key directly
-    const oldToken = jwt.sign(BASE_PAYLOAD, OLD_SECRET, { expiresIn: "1h", keyid: "v1" });
+    const oldToken = jwt.sign(BASE_PAYLOAD, OLD_SECRET, {
+      expiresIn: "1h",
+      keyid: "v1",
+      ...CLAIM_OPTIONS,
+    });
 
     // Configure the environment so v1 is still within grace period
     const supersededAtSec = Math.floor(Date.now() / 1000) - 60;
@@ -200,8 +210,30 @@ describe("verifyToken() with key rotation", () => {
     expect(() => verifyToken(unknownToken)).toThrow(/unknown key id/i);
   });
 
+  it("rejects tokens with a mismatched issuer or audience", () => {
+    const wrongIssuer = jwt.sign(BASE_PAYLOAD, ACTIVE_SECRET, {
+      expiresIn: "1h",
+      keyid: "v2",
+      issuer: "another-service",
+      audience: CLAIM_OPTIONS.audience,
+    });
+    const wrongAudience = jwt.sign(BASE_PAYLOAD, ACTIVE_SECRET, {
+      expiresIn: "1h",
+      keyid: "v2",
+      issuer: CLAIM_OPTIONS.issuer,
+      audience: "another-api",
+    });
+
+    expect(() => verifyToken(wrongIssuer)).toThrow(/invalid token/i);
+    expect(() => verifyToken(wrongAudience)).toThrow(/invalid token/i);
+  });
+
   it("rejects a token from a previous key whose grace period has expired", () => {
-    const oldToken = jwt.sign(BASE_PAYLOAD, OLD_SECRET, { expiresIn: "1h", keyid: "v1" });
+    const oldToken = jwt.sign(BASE_PAYLOAD, OLD_SECRET, {
+      expiresIn: "1h",
+      keyid: "v1",
+      ...CLAIM_OPTIONS,
+    });
 
     // Set supersededAt 8 days ago — past the grace window
     const eightDaysAgoSec = Math.floor((Date.now() - 8 * 24 * 60 * 60 * 1000) / 1000);
@@ -217,7 +249,10 @@ describe("verifyToken() with key rotation", () => {
 
   it("falls back to active secret for legacy tokens with no kid header", () => {
     // Token signed without a kid (pre-rotation tokens)
-    const legacyToken = jwt.sign(BASE_PAYLOAD, ACTIVE_SECRET, { expiresIn: "1h" });
+    const legacyToken = jwt.sign(BASE_PAYLOAD, ACTIVE_SECRET, {
+      expiresIn: "1h",
+      ...CLAIM_OPTIONS,
+    });
     // No kid in header — falls back to active secret
     const decoded = verifyToken(legacyToken);
     expect(decoded.userId).toBe("u1");
@@ -229,7 +264,7 @@ describe("verifyToken() with key rotation", () => {
     const expiredToken = jwt.sign(
       { ...BASE_PAYLOAD, iat: Math.floor(Date.now() / 1000) - 7200 },
       ACTIVE_SECRET,
-      { expiresIn: 1, keyid: "v2" },
+      { expiresIn: 1, keyid: "v2", ...CLAIM_OPTIONS },
     );
     // Wait is not needed: token exp = iat + 1 which is in the past
     expect(() => verifyToken(expiredToken)).toThrow(/expired/i);

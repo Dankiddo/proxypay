@@ -23,7 +23,8 @@ import {
 export const DEFAULT_STALE_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour
 
 export interface ProviderBalanceValue {
-  availableBalance: number;
+  /** Provider balances may arrive as strings (e.g. MTN) to preserve precision (Issue #1051). */
+  availableBalance: number | string;
   currency: string;
 }
 

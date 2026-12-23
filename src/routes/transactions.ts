@@ -1,4 +1,4 @@
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import { logger } from "../utils/logger";
 import {
   cancelTransactionHandler,
@@ -35,12 +35,59 @@ import {
 import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "../middleware/errorHandler";
 import { requirePermission } from "../middleware/rbac";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+
+const ShareReceiptSchema = z.object({
+  expiresIn: z.coerce.number().finite().optional(),
+});
 import { transactionReversalService } from "../services/transactionReversalService";
+import { MAX_TRANSACTION_AMOUNT } from "../config/limits";
 
 export const transactionRoutes = Router();
 transactionRoutes.use(createExportRoutes());
 
 const transactionModel = new TransactionModel();
+
+/**
+ * Validate that a transaction amount is a positive finite number within the
+ * configured upper bound. Rejects values that could overflow or bypass
+ * business logic limits before they reach any handler.
+ */
+const validateAmountBounds = (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void => {
+  const rawAmount = req.body?.amount;
+  const amount = typeof rawAmount === "string" ? Number(rawAmount) : rawAmount;
+
+  if (
+    typeof amount !== "number" ||
+    !Number.isFinite(amount) ||
+    amount <= 0
+  ) {
+    res.status(400).json({
+      error: "Invalid transaction amount",
+      code: ERROR_CODES.VALIDATION_ERROR,
+      details: { amount: "Amount must be a positive finite number" },
+    });
+    return;
+  }
+
+  if (amount > MAX_TRANSACTION_AMOUNT) {
+    res.status(400).json({
+      error: "Transaction amount exceeds maximum allowed",
+      code: ERROR_CODES.VALIDATION_ERROR,
+      details: {
+        amount: `Amount must not exceed ${MAX_TRANSACTION_AMOUNT}`,
+      },
+    });
+    return;
+  }
+
+  next();
+};
 
 // Serve a PDF receipt for a single transaction (private - requires auth)
 transactionRoutes.get(
@@ -145,6 +192,7 @@ transactionRoutes.post(
   TimeoutPresets.quick,
   haltOnTimedout,
   authenticateToken,
+  validateRequest(ShareReceiptSchema),
   async (req: Request, res: Response) => {
     try {
       const { id } = req.params;
@@ -275,6 +323,7 @@ transactionRoutes.post(
   haltOnTimedout,
   normalizeProvider,
   validateTransaction,
+  validateAmountBounds,
   validateNetworkMiddleware,
   geolocateMiddleware,
   depositHandler,
@@ -289,6 +338,7 @@ transactionRoutes.post(
   haltOnTimedout,
   normalizeProvider,
   validateTransaction,
+  validateAmountBounds,
   validateNetworkMiddleware,
   geolocateMiddleware,
   withdrawHandler,

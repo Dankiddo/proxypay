@@ -1,7 +1,7 @@
 {
   "env": "development",
   "database": {
-    "url": "postgresql://localhost/mobile_money_dev"
+    "url": "postgres://postgres:postgres@localhost:5432/app_dev"
   },
   "redis": {
     "url": "redis://localhost:6379"

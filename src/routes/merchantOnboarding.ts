@@ -16,6 +16,7 @@ import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import {
   MerchantOnboardingService,
+  ConflictError,
   type OnboardingStep,
 } from "../services/merchantOnboarding";
 import { authenticateToken } from "../middleware/auth";
@@ -57,6 +58,22 @@ function sendError(
     success: false,
     error: { message, ...(code ? { code } : {}) },
   });
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { code?: unknown; message?: unknown };
+  if (err.code === "23505" || err.code === "ER_DUP_ENTRY" || err.code === 11000) {
+    return true;
+  }
+  const message = typeof err.message === "string" ? err.message : "";
+  return /duplicate key|unique constraint|already exists/i.test(message);
+}
+
+function isConflictError(error: unknown): boolean {
+  if (error instanceof ConflictError) return true;
+  if (!error || typeof error !== "object") return false;
+  return (error as { name?: unknown }).name === "ConflictError";
 }
 
 // ---------------------------------------------------------------------------
@@ -151,6 +168,15 @@ router.post(
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Internal server error";
+      if (isConflictError(error) || isDuplicateKeyError(error)) {
+        sendError(
+          res,
+          409,
+          message || "Merchant already exists",
+          "MERCHANT_ALREADY_EXISTS",
+        );
+        return;
+      }
       if (message.includes("not found")) {
         sendError(res, 404, message, "MERCHANT_NOT_FOUND");
         return;

@@ -1,5 +1,6 @@
 import { pool } from "../config/database";
 import logger from "../utils/logger";
+import { normalizeAuditLogPagination } from "../utils/auditLogPagination";
 
 export interface AuditLog {
   id: string;
@@ -13,10 +14,11 @@ export const auditService = {
   /**
    * Fetch audit logs for a specific user
    * @param userId - The user ID to fetch logs for
-   * @param limit - Maximum number of logs to return (default: 100)
+   * @param limit - Maximum number of logs to return (default: 100, capped at 1000)
    * @param offset - Number of logs to skip (default: 0)
    */
-  fetchAuditLogs: async (userId: string, limit: number = 100, offset: number = 0): Promise<AuditLog[]> => {
+  fetchAuditLogs: async (userId: string, limit?: number, offset?: number): Promise<AuditLog[]> => {
+    const page = normalizeAuditLogPagination(limit, offset);
     try {
       const query = `
         SELECT id, user_id as "userId", action, created_at as timestamp, metadata
@@ -25,7 +27,7 @@ export const auditService = {
         ORDER BY created_at DESC
         LIMIT $2 OFFSET $3
       `;
-      const result = await pool.query(query, [userId, limit, offset]);
+      const result = await pool.query(query, [userId, page.limit, page.offset]);
       return result.rows;
     } catch (error) {
       logger.error({ error, userId }, 'Failed to fetch audit logs');

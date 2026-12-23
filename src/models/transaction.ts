@@ -1,4 +1,6 @@
+import { PoolClient } from "pg";
 import { queryRead, queryWrite } from "../config/database";
+import logger from "../utils/logger";
 import { generateReferenceNumber } from "../utils/referenceGenerator";
 import { decodeTransactionCursor } from "../utils/transactionCursor";
 import { encrypt, decrypt, hashSearchValue } from "../utils/encryption";
@@ -246,6 +248,7 @@ const TRANSACTION_SELECT_COLUMNS = `
   provider_reference AS "providerReference",
   type,
   amount::text AS amount,
+  fee_amount::text AS "feeAmount",
   phone_number AS "phoneNumber",
   provider,
   stellar_address AS "stellarAddress",
@@ -300,6 +303,7 @@ export function mapTransactionRow(row: any): any {
     referenceNumber: row.referenceNumber,
     type: row.type,
     amount: String(row.amount),
+    feeAmount: String(row.feeAmount ?? "0"),
     phoneNumber: decrypt(row.phoneNumber),
     provider: row.provider,
     stellarAddress: decrypt(row.stellarAddress),
@@ -410,44 +414,47 @@ export class TransactionModel {
     };
   }
 
-  async create(data: any) {
+  async create(data: any, client?: PoolClient) {
     validateTags(data.tags ?? []);
     const metadata = validateMetadata(data.metadata);
     const ref = await generateReferenceNumber();
 
-    const result = await queryWrite(
+    const insertQuery =
       `INSERT INTO transactions (
-        reference_number, provider_reference, type, amount, currency,
+        reference_number, provider_reference, type, amount, fee_amount, currency,
         original_amount, converted_amount, phone_number, provider,
         phone_search_tokens, stellar_address, status, tags, notes, user_id,
         idempotency_key, idempotency_expires_at, metadata, location_metadata,
         notes_search_tokens
       ) VALUES (
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20
-      ) RETURNING *`,
-      [
-        ref,
-        data.providerReference ?? null,
-        data.type,
-        data.amount,
-        data.currency ?? "USD",
-        data.originalAmount ?? data.amount,
-        data.convertedAmount ?? null,
-        encrypt(data.phoneNumber),
-        data.provider,
-        phoneSearchTokens(data.phoneNumber),
-        encrypt(data.stellarAddress), // ✅ FIXED BUG HERE
-        data.status,
-        data.tags ?? [],
-        encrypt(data.notes ?? null),
-        data.userId ?? null,
-        data.idempotencyKey ?? null,
-        data.idempotencyExpiresAt ?? null,
-        JSON.stringify(metadata),
-        data.locationMetadata ? JSON.stringify(data.locationMetadata) : null,
-        notesSearchTokens(data.notes),
-      ],
-    );
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21
+      ) RETURNING ${TRANSACTION_SELECT_COLUMNS}`;
+    const values = [
+      ref,
+      data.providerReference ?? null,
+      data.type,
+      data.amount,
+      data.fee ?? 0,
+      data.currency ?? "USD",
+      data.originalAmount ?? data.amount,
+      data.convertedAmount ?? null,
+      encrypt(data.phoneNumber),
+      data.provider,
+      phoneSearchTokens(data.phoneNumber),
+      encrypt(data.stellarAddress),
+      data.status,
+      data.tags ?? [],
+      encrypt(data.notes ?? null),
+      data.userId ?? null,
+      data.idempotencyKey ?? null,
+      data.idempotencyExpiresAt ?? null,
+      JSON.stringify(metadata),
+      data.locationMetadata ? JSON.stringify(data.locationMetadata) : null,
+      notesSearchTokens(data.notes),
+    ];
+    const result = client
+      ? await client.query(insertQuery, values)
+      : await queryWrite(insertQuery, values);
 
     const transaction = mapTransactionRow(result.rows[0]);
 
@@ -456,10 +463,7 @@ export class TransactionModel {
       await Promise.resolve(
         CachedTransactionInvalidation.invalidateUserCaches(data.userId),
       ).catch((err) => {
-        console.warn(
-          "[cache] Failed to invalidate user caches on transaction create",
-          err,
-        );
+        logger.warn({ err }, "[cache] Failed to invalidate user caches on transaction create");
       });
     }
 
@@ -467,19 +471,13 @@ export class TransactionModel {
       await Promise.resolve(
         CachedTransactionInvalidation.invalidateProviderStats(data.provider),
       ).catch((err) => {
-        console.warn(
-          "[cache] Failed to invalidate provider stats on transaction create",
-          err,
-        );
+        logger.warn({ err }, "[cache] Failed to invalidate provider stats on transaction create");
       });
     } else {
       await Promise.resolve(
         CachedTransactionInvalidation.invalidateGeneralStats(),
       ).catch((err) => {
-        console.warn(
-          "[cache] Failed to invalidate general stats on transaction create",
-          err,
-        );
+        logger.warn({ err }, "[cache] Failed to invalidate general stats on transaction create");
       });
     }
 
@@ -502,16 +500,53 @@ export class TransactionModel {
   /**
    * Set a transaction's status.
    *
-   * When `currentStatus` is given, the transition is validated against it and
-   * the UPDATE only applies if the row still has that status (compare-and-set
-   * in a single statement). If another worker changed the status first, a
-   * TransactionStatusConflictError is thrown instead of silently overwriting
-   * its result (last-writer-wins).
+   * Optimistic concurrency control (compare-and-set in a single statement):
+   * the UPDATE only applies if the row still has the expected status (and,
+   * when supplied, the expected version). If another worker changed the row
+   * first, a TransactionStatusConflictError is thrown instead of silently
+   * overwriting its result (last-writer-wins).
+   *
+   * When `currentStatus` is omitted, the row's current status is read first
+   * and used as the expected status, so concurrent writers can never race
+   * into an inconsistent final state even without a distributed lock.
    */
-  async updateStatus(id: string, status: TransactionStatus, userId?: string, currentStatus?: TransactionStatus) {
-    if (currentStatus) {
-      transactionStatusWorkflowService.validateBaseTransition(id, currentStatus, status);
+  async updateStatus(
+    id: string,
+    status: TransactionStatus,
+    userId?: string,
+    currentStatus?: TransactionStatus,
+    expectedVersion?: number,
+  ) {
+    let expectedStatus = currentStatus;
+
+    if (expectedStatus) {
+      transactionStatusWorkflowService.validateBaseTransition(
+        id,
+        expectedStatus,
+        status,
+      );
+    } else {
+      // No explicit expectation: snapshot the current status so the UPDATE
+      // below is still a compare-and-set and cannot clobber a concurrent
+      // transition.
+      let snapshotQ = `SELECT status FROM transactions WHERE id=$1`;
+      const snapshotParams: any[] = [id];
+      if (userId) {
+        snapshotQ += ` AND user_id=$2`;
+        snapshotParams.push(userId);
+      }
+      const snapshot = await queryWrite(snapshotQ, snapshotParams);
+      if (!snapshot.rowCount) {
+        return;
+      }
+      expectedStatus = snapshot.rows[0].status as TransactionStatus;
+      transactionStatusWorkflowService.validateBaseTransition(
+        id,
+        expectedStatus,
+        status,
+      );
     }
+
     let q = `UPDATE transactions SET status=$1, updated_at=NOW() WHERE id=$2`;
     const params: any[] = [status, id];
 
@@ -520,33 +555,34 @@ export class TransactionModel {
       q += ` AND user_id=$${params.length}`;
     }
 
-    if (currentStatus) {
-      params.push(currentStatus);
-      q += ` AND status=$${params.length}`;
+    params.push(expectedStatus);
+    q += ` AND status=$${params.length}`;
+
+    if (expectedVersion !== undefined) {
+      params.push(expectedVersion);
+      q += ` AND version=$${params.length}`;
     }
 
     q += ` RETURNING user_id, provider, reference_number, updated_at`;
 
     const res = await queryWrite(q, params);
     if (!res.rowCount) {
-      if (currentStatus) {
-        // Distinguish "not found" from "status changed underneath us". Read
-        // from the primary so replica lag can't hide the concurrent write.
-        let existsQ = `SELECT status FROM transactions WHERE id=$1`;
-        const existsParams: any[] = [id];
-        if (userId) {
-          existsQ += ` AND user_id=$2`;
-          existsParams.push(userId);
-        }
-        const existing = await queryWrite(existsQ, existsParams);
-        if (existing.rowCount) {
-          throw new TransactionStatusConflictError(
-            id,
-            currentStatus,
-            existing.rows[0].status,
-            status,
-          );
-        }
+      // Distinguish "not found" from "status changed underneath us". Read
+      // from the primary so replica lag can't hide the concurrent write.
+      let existsQ = `SELECT status FROM transactions WHERE id=$1`;
+      const existsParams: any[] = [id];
+      if (userId) {
+        existsQ += ` AND user_id=$2`;
+        existsParams.push(userId);
+      }
+      const existing = await queryWrite(existsQ, existsParams);
+      if (existing.rowCount) {
+        throw new TransactionStatusConflictError(
+          id,
+          expectedStatus,
+          existing.rows[0].status,
+          status,
+        );
       }
       return;
     }
@@ -558,10 +594,7 @@ export class TransactionModel {
       await Promise.resolve(
         CachedTransactionInvalidation.invalidateUserCaches(row.user_id),
       ).catch((err) => {
-        console.warn(
-          "[cache] Failed to invalidate user caches on transaction status update",
-          err,
-        );
+        logger.warn({ err }, "[cache] Failed to invalidate user caches on transaction status update");
       });
     }
 
@@ -569,19 +602,13 @@ export class TransactionModel {
       await Promise.resolve(
         CachedTransactionInvalidation.invalidateProviderStats(row.provider),
       ).catch((err) => {
-        console.warn(
-          "[cache] Failed to invalidate provider stats on transaction update",
-          err,
-        );
+        logger.warn({ err }, "[cache] Failed to invalidate provider stats on transaction update");
       });
     } else {
       await Promise.resolve(
         CachedTransactionInvalidation.invalidateGeneralStats(),
       ).catch((err) => {
-        console.warn(
-          "[cache] Failed to invalidate general stats on transaction update",
-          err,
-        );
+        logger.warn({ err }, "[cache] Failed to invalidate general stats on transaction update");
       });
     }
 
@@ -590,10 +617,7 @@ export class TransactionModel {
     // key around, otherwise the stale key blocks legitimate retries (#619).
     if (TERMINAL_IDEMPOTENCY_STATUSES.has(status)) {
       await this.releaseIdempotencyKey(id).catch((err) => {
-        console.warn(
-          `[idempotency] Failed to release key for transaction ${id}:`,
-          err instanceof Error ? err.message : err,
-        );
+        logger.warn({ err }, `[idempotency] Failed to release key for transaction ${id}`);
       });
     }
 
@@ -683,6 +707,71 @@ export class TransactionModel {
 
     return {
       processed: res.rows.length,
+      lastId: res.rows.length ? res.rows[res.rows.length - 1].id : null,
+    };
+  }
+
+  /**
+   * Recompute notes search tokens for rows the
+   * trg_transactions_flag_stale_notes_search_tokens trigger flagged: rows
+   * whose notes were written without their tokens. Processes one keyset page
+   * per call; pass the returned lastId back as `afterId`, and stop when
+   * `processed` is 0.
+   *
+   * Each UPDATE only applies if the row's notes still match what was read, so
+   * a concurrent edit is never overwritten with tokens for older notes; such a
+   * row stays flagged (or was re-indexed by its writer) and is retried later.
+   * A row whose notes cannot be decrypted is skipped and left flagged.
+   */
+  async reindexStaleNotesSearchTokens(
+    batchSize = 500,
+    afterId: string | null = null,
+  ): Promise<{
+    processed: number;
+    reindexed: number;
+    failed: number;
+    lastId: string | null;
+  }> {
+    const res = await queryWrite(
+      `SELECT id, notes, admin_notes
+       FROM transactions
+       WHERE notes_search_tokens_stale
+         AND ($1::uuid IS NULL OR id > $1::uuid)
+       ORDER BY id
+       LIMIT $2`,
+      [afterId, batchSize],
+    );
+
+    let reindexed = 0;
+    let failed = 0;
+    for (const row of res.rows) {
+      let tokens: string[];
+      let adminTokens: string[];
+      try {
+        tokens = notesSearchTokens(decrypt(row.notes ?? null));
+        adminTokens = notesSearchTokens(decrypt(row.admin_notes ?? null));
+      } catch {
+        failed++;
+        continue;
+      }
+
+      const update = await queryWrite(
+        `UPDATE transactions
+         SET notes_search_tokens = $1,
+             admin_notes_search_tokens = $2,
+             notes_search_tokens_stale = false
+         WHERE id = $3
+           AND notes IS NOT DISTINCT FROM $4
+           AND admin_notes IS NOT DISTINCT FROM $5`,
+        [tokens, adminTokens, row.id, row.notes, row.admin_notes],
+      );
+      reindexed += update.rowCount ?? 0;
+    }
+
+    return {
+      processed: res.rows.length,
+      reindexed,
+      failed,
       lastId: res.rows.length ? res.rows[res.rows.length - 1].id : null,
     };
   }

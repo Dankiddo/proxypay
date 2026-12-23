@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import { setApiVersion } from "../../middleware/apiVersion";
 import { v4 as uuidv4 } from "uuid";
+import { MAX_TRANSACTION_AMOUNT } from "../../config/limits";
 
 export const transactionRoutesV2 = Router();
 
@@ -44,6 +45,14 @@ transactionRoutesV2.post(
       return res.status(400).json({
         error: "Validation Error",
         message: "Invalid or missing amount: must be greater than 0",
+        version: "v2"
+      });
+    }
+
+    if (Number(amount) > MAX_TRANSACTION_AMOUNT) {
+      return res.status(400).json({
+        error: "Validation Error",
+        message: `amount exceeds maximum allowed value of ${MAX_TRANSACTION_AMOUNT}`,
         version: "v2"
       });
     }
@@ -103,6 +112,14 @@ transactionRoutesV2.post(
       return res.status(400).json({
         error: "Validation Error",
         message: "Invalid or missing amount: must be greater than 0",
+        version: "v2"
+      });
+    }
+
+    if (Number(amount) > MAX_TRANSACTION_AMOUNT) {
+      return res.status(400).json({
+        error: "Validation Error",
+        message: `amount exceeds maximum allowed value of ${MAX_TRANSACTION_AMOUNT}`,
         version: "v2"
       });
     }

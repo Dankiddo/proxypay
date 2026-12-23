@@ -46,7 +46,7 @@ export async function runDailyProviderReconciliation(): Promise<void> {
         logger.info(`[Daily Provider Reconciliation] Completed ${config.provider}: ${result.match_rate}% match rate`);
 
       } catch (error) {
-        logger.error(error, `[Daily Provider Reconciliation] Failed for ${config.provider}`);
+        logger.error({ error, stack: (error as Error).stack, provider: config.provider }, `[Daily Provider Reconciliation] Failed for ${config.provider}`);
 
         results.push({
           provider: config.provider,
@@ -90,7 +90,7 @@ export async function runDailyProviderReconciliation(): Promise<void> {
     }
 
   } catch (error) {
-    logger.error(error, "[Daily Provider Reconciliation] Job failed");
+    logger.error({ error, stack: (error as Error).stack }, "[Daily Provider Reconciliation] Job failed");
     throw error;
   }
 }
@@ -110,7 +110,7 @@ export async function runManualProviderReconciliation(
     logger.info(`[Manual Provider Reconciliation] Completed: ${result.match_rate}% match rate`);
     return result;
   } catch (error) {
-    logger.error(error, `[Manual Provider Reconciliation] Failed`);
+    logger.error({ error, stack: (error as Error).stack }, `[Manual Provider Reconciliation] Failed`);
     throw error;
   }
 }

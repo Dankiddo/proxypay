@@ -194,6 +194,34 @@ export function sanitizeSentryEvent<T extends Record<string, any>>(event: T): T 
 
 const app = express();
 
+// ── Strict Content-Type enforcement ─────────────────────────────────────────
+// Reject any POST/PUT/PATCH request whose Content-Type is not JSON. This
+// prevents form-encoded or other payloads from bypassing JSON schema
+// validation that relies on JSON parsing errors to reject invalid input.
+const JSON_CONTENT_TYPE = "application/json";
+const BODY_METHODS = new Set(["POST", "PUT", "PATCH"]);
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  if (!BODY_METHODS.has(req.method)) return next();
+
+  const contentType = req.headers["content-type"];
+  const mediaType = typeof contentType === "string"
+    ? contentType.split(";")[0].trim().toLowerCase()
+    : "";
+
+  if (mediaType !== JSON_CONTENT_TYPE) {
+    const body: ErrorResponse = {
+      error: {
+        code: ErrorCode.BAD_REQUEST,
+        message: `Unsupported Content-Type. Expected ${JSON_CONTENT_TYPE}.`,
+      },
+    };
+    return res.status(415).json(body);
+  }
+
+  next();
+});
+
 // Preserve raw request body buffer for signature verification middleware.
 app.use(
   express.json({
@@ -261,35 +289,6 @@ app.get(
           requestId: req.headers["x-request-id"] ?? undefined,
           status: detailed.status,
         },
-        "Detailed health diagnostics accessed",
-      );
-      res.status(detailed.status === "down" ? 503 : 200).json(detailed);
-    } catch (err) {
-      next(err);
-    }
-  },
-);
+        "Detailed 
 
-app.use("/api", webhookRoutes);
-
-// ── Shared error middleware ─────────────────────────────────────────────────
-// Maps expected domain errors (ApiError) to their stable status + code, and
-// falls back to a generic INTERNAL_ERROR for anything unexpected. Error data
-// is sanitized before logging so provider error bodies never leak secrets.
-app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  if (err instanceof ApiError) {
-    const body: ErrorResponse = {
-      error: { code: err.code, message: err.message, details: err.details },
-    };
-    res.status(err.status).json(body);
-    return;
-  }
-
-  logger.error({ err: sanitize(err) }, "Unhandled error");
-  const body: ErrorResponse = {
-    error: { code: ErrorCode.INTERNAL_ERROR, message: "Internal server error" },
-  };
-  res.status(500).json(body);
-});
-
-export default app;
+/* … truncated 1026 chars — edit only what you need near the top … */

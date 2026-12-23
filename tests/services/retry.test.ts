@@ -1,4 +1,9 @@
-import { isTransientError, withRetry } from "../../src/services/retry";
+import logger from "../../src/utils/logger";
+import {
+  computeBackoffDelay,
+  isTransientError,
+  withRetry,
+} from "../../src/services/retry";
 
 describe("retry service", () => {
   describe("isTransientError", () => {
@@ -17,7 +22,63 @@ describe("retry service", () => {
     });
   });
 
+  describe("computeBackoffDelay", () => {
+    it("doubles the delay each attempt without a cap", () => {
+      const opts = { baseDelayMs: 100 };
+      expect([1, 2, 3, 4].map((a) => computeBackoffDelay(a, opts))).toEqual([
+        100, 200, 400, 800,
+      ]);
+    });
+
+    it("caps the delay at maxDelayMs", () => {
+      const opts = { baseDelayMs: 1000, maxDelayMs: 5000 };
+      expect([1, 2, 3, 4, 10].map((a) => computeBackoffDelay(a, opts))).toEqual([
+        1000, 2000, 4000, 5000, 5000,
+      ]);
+    });
+
+    it("applies full jitter within [0, capped delay)", () => {
+      const base = { baseDelayMs: 1000, maxDelayMs: 5000, jitter: "full" as const };
+      expect(computeBackoffDelay(3, { ...base, random: () => 0 })).toBe(0);
+      expect(computeBackoffDelay(3, { ...base, random: () => 0.5 })).toBe(2000);
+      expect(computeBackoffDelay(10, { ...base, random: () => 0.999 })).toBe(4995);
+    });
+  });
+
   describe("withRetry", () => {
+    it("waits a capped, jittered delay between retries", async () => {
+      jest.useFakeTimers();
+      jest.spyOn(logger, "warn").mockImplementation(() => {});
+      let calls = 0;
+      const fn = jest.fn(async () => {
+        calls++;
+        if (calls < 3) throw new Error("ETIMEDOUT");
+        return "ok";
+      });
+
+      const promise = withRetry(fn, {
+        maxAttempts: 3,
+        baseDelayMs: 1000,
+        maxDelayMs: 1500,
+        jitter: "full",
+        random: () => 0.5,
+      });
+      void promise.catch(() => undefined);
+
+      await Promise.resolve();
+      expect(fn).toHaveBeenCalledTimes(1);
+      // attempt 1: 0.5 * min(1500, 1000) = 500
+      await jest.advanceTimersByTimeAsync(500);
+      expect(fn).toHaveBeenCalledTimes(2);
+      // attempt 2: 0.5 * min(1500, 2000) = 750
+      await jest.advanceTimersByTimeAsync(749);
+      expect(fn).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(1);
+      await expect(promise).resolves.toBe("ok");
+
+      jest.useRealTimers();
+    });
+
     it("succeeds on first attempt", async () => {
       const fn = jest.fn().mockResolvedValue(42);
       await expect(
@@ -53,7 +114,7 @@ describe("retry service", () => {
 
     it("waits with exponential backoff between transient retries", async () => {
       jest.useFakeTimers();
-      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const warnSpy = jest.spyOn(logger, "warn").mockImplementation(() => undefined);
       let calls = 0;
       const fn = jest.fn(async () => {
         calls++;
@@ -70,8 +131,8 @@ describe("retry service", () => {
       expect(fn).toHaveBeenCalledTimes(1);
       expect(warnSpy).toHaveBeenNthCalledWith(
         1,
-        "[retry] transient failure attempt 1/3, backing off",
-        "ETIMEDOUT",
+        { attempt: 1, maxAttempts: 3, error: "ETIMEDOUT" },
+        "[retry] transient failure, backing off",
       );
 
       await jest.advanceTimersByTimeAsync(99);
@@ -82,8 +143,8 @@ describe("retry service", () => {
       expect(fn).toHaveBeenCalledTimes(2);
       expect(warnSpy).toHaveBeenNthCalledWith(
         2,
-        "[retry] transient failure attempt 2/3, backing off",
-        "ETIMEDOUT",
+        { attempt: 2, maxAttempts: 3, error: "ETIMEDOUT" },
+        "[retry] transient failure, backing off",
       );
 
       await jest.advanceTimersByTimeAsync(199);

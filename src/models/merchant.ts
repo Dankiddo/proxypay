@@ -2,6 +2,29 @@ import { queryRead, queryWrite, pool } from "../config/database";
 import { v4 as uuidv4 } from "uuid";
 import crypto from "crypto";
 
+/**
+ * Error thrown when a merchant with the same unique identifier (e.g. email)
+ * already exists. Maps to HTTP 409 Conflict.
+ */
+export class ConflictError extends Error {
+  public readonly statusCode = 409;
+  public readonly code = "CONFLICT";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "ConflictError";
+  }
+}
+
+/**
+ * Returns true when the given error is a PostgreSQL unique violation (23505).
+ */
+export function isUniqueViolation(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { code?: string; driverError?: { code?: string } };
+  return err.code === "23505" || err.driverError?.code === "23505";
+}
+
 export interface Merchant {
   id: string;
   name: string;
@@ -90,6 +113,7 @@ export class MerchantModel {
   async create(input: CreateMerchantInput): Promise<Merchant> {
     const id = uuidv4();
     const invitationToken = crypto.randomBytes(32).toString("hex");
+    const normalizedEmail = input.email.toLowerCase().trim();
 
     const query = `
       INSERT INTO merchants (
@@ -101,23 +125,32 @@ export class MerchantModel {
       RETURNING *
     `;
 
-    const result = await queryWrite(query, [
-      id,
-      input.name,
-      input.email.toLowerCase().trim(),
-      input.phoneNumber,
-      input.businessName || null,
-      input.businessType || null,
-      input.taxId || null,
-      input.address || null,
-      input.city || null,
-      input.country || "CM",
-      invitationToken,
-      JSON.stringify(input.metadata || {}),
-    ]);
+    try {
+      const result = await queryWrite(query, [
+        id,
+        input.name,
+        normalizedEmail,
+        input.phoneNumber,
+        input.businessName || null,
+        input.businessType || null,
+        input.taxId || null,
+        input.address || null,
+        input.city || null,
+        input.country || "CM",
+        invitationToken,
+        JSON.stringify(input.metadata || {}),
+      ]);
 
-    const row = result.rows[0];
-    return this.mapRowToMerchant(row);
+      const row = result.rows[0];
+      return this.mapRowToMerchant(row);
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw new ConflictError(
+          `A merchant with email ${normalizedEmail} already exists`
+        );
+      }
+      throw error;
+    }
   }
 
   async createMany(
@@ -167,7 +200,11 @@ export class MerchantModel {
 
           created.push(this.mapRowToMerchant(result.rows[0]));
         } catch (error) {
-          const errorMessage = error instanceof Error ? error.message : "Unknown error";
+          const errorMessage = isUniqueViolation(error)
+            ? `A merchant with email ${input.email.toLowerCase().trim()} already exists`
+            : error instanceof Error
+              ? error.message
+              : "Unknown error";
           errors.push({
             row: rowNum,
             error: errorMessage,
@@ -474,26 +511,37 @@ export class MerchantModel {
       RETURNING *
     `;
 
-    const result = await queryWrite(query, [
-      id,
-      input.name,
-      input.email.toLowerCase().trim(),
-      input.phoneNumber,
-      input.businessName || null,
-      input.businessType || null,
-      input.taxId || null,
-      input.address || null,
-      input.city || null,
-      input.country || "CM",
-      invitationToken,
-      JSON.stringify(input.metadata || {}),
-      parentId,
-      hierarchyLevel,
-      hierarchyPath,
-      input.maxSubAccounts ?? 10,
-    ]);
+    const normalizedEmail = input.email.toLowerCase().trim();
 
-    return this.mapRowToMerchant(result.rows[0]);
+    try {
+      const result = await queryWrite(query, [
+        id,
+        input.name,
+        normalizedEmail,
+        input.phoneNumber,
+        input.businessName || null,
+        input.businessType || null,
+        input.taxId || null,
+        input.address || null,
+        input.city || null,
+        input.country || "CM",
+        invitationToken,
+        JSON.stringify(input.metadata || {}),
+        parentId,
+        hierarchyLevel,
+        hierarchyPath,
+        input.maxSubAccounts ?? 10,
+      ]);
+
+      return this.mapRowToMerchant(result.rows[0]);
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw new ConflictError(
+          `A merchant with email ${normalizedEmail} already exists`
+        );
+      }
+      throw error;
+    }
   }
 
   /**

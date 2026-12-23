@@ -12,6 +12,10 @@ import {
   enableReplica,
 } from "../middleware/readReplicaRouting";
 import { checkReplicaHealth } from "../config/database";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+
+const ReplicaUrlSchema = z.object({ url: z.string().min(1).max(2048) });
 
 const router = Router();
 
@@ -44,7 +48,7 @@ router.get("/", async (_req: Request, res: Response) => {
  * Manually remove a replica from rotation.
  * Body: { url: string }
  */
-router.post("/disable", (req: Request, res: Response) => {
+router.post("/disable", validateRequest(ReplicaUrlSchema), (req: Request, res: Response) => {
   const { url } = req.body;
   if (!url || typeof url !== "string") {
     res.status(400).json({ error: "url is required" });
@@ -67,7 +71,7 @@ router.post("/disable", (req: Request, res: Response) => {
  * Re-enable a previously disabled replica.
  * Body: { url: string }
  */
-router.post("/enable", (req: Request, res: Response) => {
+router.post("/enable", validateRequest(ReplicaUrlSchema), (req: Request, res: Response) => {
   const { url } = req.body;
   if (!url || typeof url !== "string") {
     res.status(400).json({ error: "url is required" });

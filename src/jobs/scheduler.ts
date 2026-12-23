@@ -42,21 +42,18 @@ import { runRetentionPurgeJob } from "./retentionPurgeJob";
 import { runTravelRuleAuditReportJob } from "./travelRuleAuditReportJob";
 import { runRedisKeyExpirationMonitorJob } from "./redisKeyExpirationJob";
 import { runIdempotencyCleanupJob } from "./idempotencyCleanupJob";
+import { runNotesSearchReindexJob } from "./notesSearchReindexJob";
 import { runNotificationHealthCheckJob } from "./notificationHealthCheckJob";
 import { runComplianceExpiryAlertJob } from "./complianceExpiryAlertJob";
 import { runProviderSessionRefreshJob } from "./providerSessionRefreshJob";
 import { startNotificationWorker } from "../workers/notificationWorker";
 import logger from "../utils/logger";
-
-interface JobConfig {
-  name: string;
-  schedule: string;
-  handler: () => Promise<void>;
-}
+import { runJob, setJobFailureAlerting, type JobConfig } from "./jobRunner";
 
 const JOBS: JobConfig[] = [
   {
     name: "sanction-sync",
+    heavy: true,
     critical: true,
     // Daily at 1:00 AM - syncs internal sanction list with global lists
     schedule: process.env.SANCTION_SYNC_CRON || "0 1 * * *",
@@ -64,18 +61,21 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "retention-purge",
+    heavy: true,
     // Daily at 1:30 AM - enforces the configured GDPR retention period per data type
     schedule: process.env.RETENTION_PURGE_CRON || "30 1 * * *",
     handler: runRetentionPurgeJob,
   },
   {
     name: "cleanup",
+    heavy: true,
     // Daily at 2:00 AM - deletes old completed/failed transactions
     schedule: process.env.CLEANUP_CRON || "0 2 * * *",
     handler: runCleanupJob,
   },
   {
     name: "report",
+    heavy: true,
     // Daily at 6:00 AM - generates previous-day transaction summary
     schedule: process.env.REPORT_CRON || "0 6 * * *",
     handler: runReportJob,
@@ -88,12 +88,14 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "account-merge",
+    heavy: true,
     // Daily at 3:00 AM - merges inactive auxiliary Stellar accounts
     schedule: process.env.ACCOUNT_MERGE_CRON || "0 3 * * *",
     handler: runAccountMergeJob,
   },
   {
     name: "balance-monitor",
+    timeoutMs: 240000,
     critical: true,
     // Every 5 minutes - monitors hot wallet balances
     schedule: process.env.BALANCE_MONITOR_CRON || "*/5 * * * *",
@@ -101,12 +103,14 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "sep31-monitor",
+    timeoutMs: 50000,
     // Every minute - monitors SEP-31 transactions
     schedule: process.env.SEP31_MONITOR_CRON || "* * * * *",
     handler: runSep31MonitorJob,
   },
   {
     name: "fee-bump",
+    timeoutMs: 25000,
     critical: true,
     // Every 30 seconds - monitors and bumps fees for stuck transactions
     schedule: process.env.FEE_BUMP_CRON || "*/30 * * * * *",
@@ -114,6 +118,7 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "sep31-fee-bump",
+    timeoutMs: 25000,
     critical: true,
     // Every 30 seconds - bumps fees for stuck SEP-31 transactions
     schedule: process.env.SEP31_FEE_BUMP_CRON || "*/30 * * * * *",
@@ -121,18 +126,23 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "provider-balance-alert",
+    timeoutMs: 540000,
     // Every 10 minutes - checks MTN/Airtel operational balances and alerts treasury when low
     schedule: process.env.PROVIDER_BALANCE_ALERT_CRON || "*/10 * * * *",
     handler: runProviderBalanceAlertJob,
   },
   {
     name: "provider-health-check",
-    // Every 5 minutes - polls provider APIs for uptime and alerts on outages
-    schedule: process.env.PROVIDER_HEALTH_CHECK_CRON || "*/5 * * * *",
+    timeoutMs: 25000,
+    // Every 30 seconds (Issue #1055) — a 5 minute polling interval let provider
+    // outages route payments to a down provider for up to 5 minutes before
+    // failover occurred. Immediate failover is also applied on request failure.
+    schedule: process.env.PROVIDER_HEALTH_CHECK_CRON || "*/30 * * * * *",
     handler: runProviderHealthCheckJob,
   },
   {
     name: "provider-token-watchdog",
+    timeoutMs: 240000,
     // Every 5 minutes - detects expired/revoked provider credentials and dead
     // or stale accounting OAuth tokens before they interrupt service
     schedule: process.env.PROVIDER_TOKEN_WATCHDOG_CRON || "*/5 * * * *",
@@ -140,6 +150,7 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "provider-reconciliation",
+    heavy: true,
     critical: true,
     // Daily at 4:00 AM - runs automated reconciliation against provider CSV reports
     schedule: process.env.PROVIDER_RECONCILIATION_CRON || "0 4 * * *",
@@ -154,6 +165,7 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "monthly-invoice",
+    heavy: true,
     // 1st of every month at midnight
     schedule: "0 0 1 * *",
     handler: runMonthlyInvoiceJob,
@@ -162,6 +174,7 @@ const JOBS: JobConfig[] = [
     ? [
         {
           name: "index-reindex",
+          heavy: true,
           // Daily at 3:00 AM by default - reindexes bloated indexes during low traffic
           schedule: INDEX_REINDEX_CRON,
           handler: runIndexReindexJob,
@@ -172,6 +185,7 @@ const JOBS: JobConfig[] = [
     ? [
         {
           name: "database-optimization",
+          heavy: true,
           // Daily at 3:30 AM by default - vacuum/analyze, fragment and
           // reorganize indexes, and maintain the query plan cache
           schedule: DB_OPTIMIZATION_CRON,
@@ -181,6 +195,7 @@ const JOBS: JobConfig[] = [
     : []),
   {
     name: "subscriptions",
+    timeoutMs: 50000,
     // Default: run every minute to pick up due subscriptions
     schedule: process.env.SUBSCRIPTION_CRON || "*/1 * * * *",
     handler: async () => {
@@ -190,6 +205,7 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "reconciliation",
+    heavy: true,
     critical: true,
     // Daily at 5:00 AM
     schedule: process.env.RECONCILIATION_CRON || "0 5 * * *",
@@ -197,6 +213,7 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "database-backup",
+    heavy: true,
     critical: true,
     // Daily at 2:00 AM
     schedule: process.env.DATABASE_BACKUP_CRON || "0 2 * * *",
@@ -204,6 +221,7 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "database-backup-verify",
+    heavy: true,
     critical: true,
     // Daily at 3:00 AM
     schedule: process.env.DATABASE_BACKUP_VERIFY_CRON || "0 3 * * *",
@@ -211,6 +229,7 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "travel-rule-audit-report",
+    heavy: true,
     // Monthly on the 2nd at 5:00 AM - generates previous month's Travel Rule coverage report
     schedule: process.env.TRAVEL_RULE_AUDIT_REPORT_CRON || "0 5 2 * *",
     handler: runTravelRuleAuditReportJob,
@@ -223,12 +242,21 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "idempotency-cleanup",
+    heavy: true,
     // Daily at 3:00 AM - purges expired idempotency keys in batches
     schedule: process.env.IDEMPOTENCY_CLEANUP_CRON || "0 3 * * *",
     handler: runIdempotencyCleanupJob,
   },
   {
+    name: "notes-search-reindex",
+    // Every 5 minutes - indexes transaction notes written without search
+    // tokens (flagged by trg_transactions_flag_stale_notes_search_tokens)
+    schedule: process.env.NOTES_SEARCH_REINDEX_CRON || "*/5 * * * *",
+    handler: async () => { await runNotesSearchReindexJob(); },
+  },
+  {
     name: "notification-health-check",
+    timeoutMs: 240000,
     // Every 5 minutes - evaluates per-channel delivery health and escalates
     // only on state transitions (#479)
     schedule: process.env.NOTIFICATION_HEALTH_CHECK_CRON || "*/5 * * * *",
@@ -243,23 +271,13 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "provider-session-refresh",
+    timeoutMs: 240000,
     // Every 5 minutes — proactively refreshes Airtel/Orange web sessions
     // 1 hour before expiry so live requests never hit an expired session.
     schedule: process.env.PROVIDER_SESSION_REFRESH_CRON || "*/5 * * * *",
     handler: async () => { await runProviderSessionRefreshJob(); },
   },
 ];
-
-async function runJob(job: JobConfig): Promise<void> {
-  const jobLogger = logger.child({ job: job.name });
-  jobLogger.info({ job: job.name }, `[${job.name}] Starting job`);
-  try {
-    await job.handler();
-    jobLogger.info({ job: job.name }, `[${job.name}] Completed`);
-  } catch (err) {
-    jobLogger.error({ err, job: job.name }, `[${job.name}] Failed`);
-  }
-}
 
 export function startJobs(): void {
   // Initialize PagerDuty integration for monitoring

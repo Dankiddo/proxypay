@@ -3,6 +3,14 @@ import { GDPRService } from "../services/gdprService";
 import { logAuditEvent } from "../utils/log-audit-event";
 import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "../middleware/errorHandler";
+import { z } from "zod";
+import { parseBody } from "../middleware/validation";
+
+// Erasure is irreversible: require an explicit `true` (or "true" from a form
+// post). Previously any truthy value — including the string "false" — passed.
+const ErasureConfirmationSchema = z.object({
+  confirmed: z.union([z.literal(true), z.literal("true")]).optional(),
+});
 
 const DATA_EXPORT_REQUIRED = "DATA_EXPORT_REQUIRED";
 const RIGHT_TO_BE_FORGOTTEN_INITIATED = "RIGHT_TO_BE_FORGOTTEN_INITIATED";
@@ -53,7 +61,9 @@ const privacyController = {
       const userId = req.user?.id || (req as any).userId;
 
       // Explicit confirmation from user via form field or api
-      const { confirmed } = req.body;
+      const body = parseBody(ErasureConfirmationSchema, req, res);
+      if (!body) return;
+      const { confirmed } = body;
 
       if (!confirmed) {
         throw createError(ERROR_CODES.INVALID_INPUT, "Erasure must be confirmed", {

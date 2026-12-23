@@ -80,6 +80,22 @@ async function getUserRole(
 }
 
 /**
+ * Determine whether the current request is a read-only impersonation session.
+ * The readOnly flag is carried on the JWT claim (req.jwtUser.readOnly) and must
+ * be enforced here as well as in auth.ts so that RBAC decisions cannot be
+ * bypassed by skipping the auth middleware.
+ */
+function isReadOnlyImpersonation(req: Request): boolean {
+  const claims = req.jwtUser as
+    | { readOnly?: boolean; impersonation?: { active?: boolean; readOnly?: boolean } }
+    | undefined;
+  return Boolean(
+    claims?.readOnly ||
+      (claims?.impersonation?.active && claims.impersonation.readOnly),
+  );
+}
+
+/**
  * Middleware to explicitly check an object and action
  */
 export function authorizeObj(resourceType: string, action: string, requireOwnership: boolean = false) {
@@ -89,6 +105,13 @@ export function authorizeObj(resourceType: string, action: string, requireOwners
         return res.status(401).json({
           error: "Unauthorized",
           message: "Authentication required",
+        });
+      }
+
+      if (isReadOnlyImpersonation(req) && action !== "read") {
+        return res.status(403).json({
+          error: "Forbidden",
+          message: "Impersonation session is read-only",
         });
       }
 
@@ -178,6 +201,15 @@ export function requirePermission(permission: string) {
         return res.status(401).json({ error: "Unauthorized" });
       }
 
+      const { objType, act } = parseLegacyPermission(permission);
+
+      if (isReadOnlyImpersonation(req) && act !== "read") {
+        return res.status(403).json({
+          error: "Forbidden",
+          message: "Impersonation session is read-only",
+        });
+      }
+
       const userRole = await getUserRole(req.jwtUser.userId);
       if (!userRole) return res.status(403).json({ error: "Forbidden" });
 
@@ -185,8 +217,6 @@ export function requirePermission(permission: string) {
       const e = await initCasbin();
 
       const sub = { id: req.jwtUser.userId, role: userRole.role_name };
-
-      const { objType, act } = parseLegacyPermission(permission);
 
       const allowed = await e.enforce(sub, { type: objType }, act);
 
@@ -206,66 +236,6 @@ export function requirePermission(permission: string) {
   };
 }
 
-export function requireAnyPermission(permissions: string[]) {
-  return async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      if (!req.jwtUser) return res.status(401).json({ error: "Unauthorized" });
-      const userRole = await getUserRole(req.jwtUser.userId);
-      if (!userRole) return res.status(403).json({ error: "Forbidden" });
-
-      req.userRole = userRole.role_name;
-      const e = await initCasbin();
-      const sub = { id: req.jwtUser.userId, role: userRole.role_name };
-
-      if (userRole.role_name === 'admin' || userRole.role_name === 'admin:system') {
-        return next();
-      }
-
-      let hasPermission = false;
-      for (const p of permissions) {
-        let objType = "*";
-        let act = p;
-        if (p.includes(":")) {
-          const parts = p.split(":");
-          objType = parts[0];
-          act = parts[1];
-        }
-        if (await e.enforce(sub, { type: objType }, act)) {
-          hasPermission = true;
-          break;
-        }
-      }
-
-      if (!hasPermission) {
-        return res.status(403).json({ error: "Forbidden", message: "Insufficient permissions." });
-      }
-
-      next();
-    } catch (error) {
-      return res.status(500).json({ error: "Internal error" });
-    }
-  };
-}
-
-export function requireRole(role: string) {
-  return async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      if (!req.jwtUser) return res.status(401).json({ error: "Unauthorized" });
-      const userRole = await getUserRole(req.jwtUser.userId);
-      if (!userRole) return res.status(403).json({ error: "Forbidden" });
-
-      req.userRole = userRole.role_name;
-
-      if (userRole.role_name !== role && userRole.role_name !== "admin") {
-        return res.status(403).json({ error: "Forbidden", message: `Required: ${role}` });
-      }
-      next();
-    } catch (error) {
-      return res.status(500).json({ error: "Internal server error" });
-    }
-  };
-}
-
 export function requireOwnDataAccess(action: "read" | "write" | "delete") {
   return authorizeObj("transaction", action, true);
 }
@@ -277,6 +247,13 @@ export const requireWriteAccess = authorizeObj("transaction", "write", false);
 export async function attachUserContext(req: Request, res: Response, next: NextFunction) {
   try {
     if (!req.jwtUser) return next();
-    const userR
-
-/* … truncated 2050 chars — edit only what you need near the top … */
+    const userRole = await getUserRole(req.jwtUser.userId);
+    if (userRole) {
+      req.userRole = userRole.role_name;
+    }
+    return next();
+  } catch (error) {
+    console.error("attachUserContext error:", error);
+    return next();
+  }
+}

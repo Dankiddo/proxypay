@@ -19,6 +19,10 @@ function buildRedisKey(provider: string, idempotencyKey: string): string {
   return `callback:${provider}:${idempotencyKey}`;
 }
 
+function buildHashKey(provider: string, payloadHash: string): string {
+  return `callback:hash:${provider}:${payloadHash}`;
+}
+
 export class CallbackIdempotencyStore {
   private records: Map<string, CallbackRecord> = new Map();
   private hashIndex: Map<string, string> = new Map();
@@ -91,11 +95,14 @@ export class CallbackIdempotencyStore {
     idempotencyKey: string,
     payloadHash: string
   ): Promise<CallbackRecord | null> {
-    // Atomically claim the callback in Redis. If the key already exists, this
-    // callback is a duplicate (e.g. retry landing on another replica).
+    // Atomically claim the callback in Redis using the payload hash as the
+    // unique key (SET NX EX). The first insert succeeds (idempotency claimed);
+    // any subsequent insert for the same (provider, payloadHash) fails and is
+    // treated as a duplicate. This mirrors a UNIQUE(provider, payloadHash)
+    // constraint enforced by the database.
     try {
-      const redisKey = buildRedisKey(provider, idempotencyKey);
-      const claimed = await redisClient.set(redisKey, "1", "EX", this.ttlSeconds, "NX");
+      const hashKey = buildHashKey(provider, payloadHash);
+      const claimed = await redisClient.set(hashKey, idempotencyKey, "EX", this.ttlSeconds, "NX");
       if (claimed === null) {
         return null;
       }
@@ -201,17 +208,15 @@ export function callbackIdempotency(options: CallbackIdempotencyOptions): Reques
     const idempotencyKey = extractCallbackIdempotencyKey(req, provider);
     const payloadHash = store.hashPayload(req.body);
 
-    const existing = await store.findDuplicate(provider, idempotencyKey, payloadHash);
+    // Atomically claim the callback by (provider, payloadHash). The first
+    // insert succeeds; any concurrent or subsequent identical callback fails
+    // the claim and is treated as a duplicate. This removes the non-atomic
+    // lookup-then-mark race in findDuplicate().
+    const record = await store.recordCallback(provider, idempotencyKey, payloadHash);
 
-    if (existing) {
+    if (!record) {
       logger.warn(
-        {
-          provider,
-          idempotencyKey,
-          payloadHash,
-          originalReceivedAt: existing.receivedAt,
-          status: existing.status,
-        },
+        { provider, idempotencyKey, payloadHash },
         `Duplicate mobile money callback detected for ${provider}; skipping processing`
       );
 
@@ -220,28 +225,6 @@ export function callbackIdempotency(options: CallbackIdempotencyOptions): Reques
 
       // Mobile money providers require 200 OK so they do not keep retrying,
       // while duplicate indicates processing was skipped.
-      return res.status(200).json({
-        status: "accepted",
-        duplicate: true,
-        message: "Duplicate callback already processed",
-        provider,
-        idempotencyKey,
-      });
-    }
-
-    // New callback: atomically claim it in Redis (SET NX EX). If another
-    // replica already claimed it, treat this as a duplicate.
-    const record = await store.recordCallback(provider, idempotencyKey, payloadHash);
-
-    if (!record) {
-      logger.warn(
-        { provider, idempotencyKey, payloadHash },
-        `Duplicate mobile money callback detected for ${provider} (Redis); skipping processing`
-      );
-
-      res.setHeader("X-Callback-Duplicate", "true");
-      res.setHeader("X-Callback-Idempotency-Key", idempotencyKey);
-
       return res.status(200).json({
         status: "accepted",
         duplicate: true,

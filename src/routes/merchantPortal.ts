@@ -1,6 +1,20 @@
 import { Router, Request, Response } from "express";
 import { generatePortalUrl, consumePortalToken, rotatePortalToken, verifyPortalToken } from "../services/merchantPortalService";
 import { authenticateToken } from "../middleware/auth";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
+
+// Expiry bounded to 1 minute – 7 days. Accepts numeric strings for backward
+// compatibility (the original handler parseInt'd the value).
+const expirySecondsField = z.coerce.number().int().min(60).max(7 * 24 * 3600).optional();
+const portalTokenField = z.string().min(1).max(4096);
+
+const GeneratePortalUrlSchema = z.object({ expirySeconds: expirySecondsField });
+const RotatePortalTokenSchema = z.object({
+  token: portalTokenField,
+  expirySeconds: expirySecondsField,
+});
+const PortalSessionSchema = z.object({ token: portalTokenField });
 
 // ---------------------------------------------------------------------------
 // Merchant Portal URL Routes (#460)
@@ -15,12 +29,11 @@ export const merchantPortalRoutes = Router();
 merchantPortalRoutes.post(
   "/:id/portal-url",
   authenticateToken,
+  validateRequest(GeneratePortalUrlSchema),
   async (req: Request, res: Response) => {
     try {
       const merchantId = req.params.id;
-      const expirySeconds = req.body.expirySeconds
-        ? parseInt(req.body.expirySeconds, 10)
-        : undefined;
+      const { expirySeconds } = req.body as z.infer<typeof GeneratePortalUrlSchema>;
 
       const result = await generatePortalUrl(merchantId, { expirySeconds });
 
@@ -48,6 +61,7 @@ merchantPortalRoutes.post(
 merchantPortalRoutes.post(
   "/:id/portal-url/rotate",
   authenticateToken,
+  validateRequest(RotatePortalTokenSchema),
   async (req: Request, res: Response) => {
     try {
       const merchantId = req.params.id;
@@ -101,6 +115,7 @@ merchantPortalRoutes.post(
  */
 merchantPortalRoutes.post(
   "/portal/session",
+  validateRequest(PortalSessionSchema),
   async (req: Request, res: Response) => {
     try {
       const { token } = req.body as { token?: string };

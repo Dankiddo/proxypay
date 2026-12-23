@@ -14,7 +14,12 @@ import { StellarService } from "../services/stellar/stellarService";
 import * as highThroughputService from "../services/stellar/highThroughputService";
 import { UserModel } from "../models/users";
 import { EmailService } from "../services/email";
-import { withRetry } from "../services/retry";
+import {
+  RetryDeadlineExceededError,
+  withRetry,
+  wouldMissDeadline,
+} from "../services/retry";
+import { getSlaDeadline } from "./transactionSla";
 import { notifyTransactionWebhook, WebhookService } from "../services/webhook";
 import { smsService } from "../services/sms";
 import { notificationRouter } from "../services/notificationRouter";
@@ -188,7 +193,7 @@ async function sendTransactionPush(
       });
     }
   } catch (pushError) {
-    console.error(`[${transactionId}] Push notification failed:`, pushError);
+    logger.error({ transactionId, err: pushError }, "Push notification failed");
   }
 }
 
@@ -196,7 +201,7 @@ async function updateProgress(transactionId: string, progress: number) {
   try {
     await (transactionModel as any).patchMetadata(transactionId, { progress });
   } catch (err) {
-    console.warn(`[${transactionId}] Failed to update progress metadata:`, err);
+    logger.warn({ transactionId, err }, "Failed to update progress metadata");
   }
 }
 
@@ -246,10 +251,14 @@ async function processTransaction(
     parseInt(process.env.RETRY_DELAY_MS || "1000", 10),
   );
 
+  const txRow = await transactionModel.findById(transactionId);
+  const slaDeadline = getSlaDeadline(txRow?.createdAt, provider);
+
   const retryConfig = {
     maxAttempts,
     baseDelayMs,
     provider,
+    deadline: slaDeadline,
     onRetry: async ({
       attempt,
       error,
@@ -266,7 +275,6 @@ async function processTransaction(
   };
 
   // Resolve sender name for sanction screening (best-effort; falls back to phone number)
-  const txRow = await transactionModel.findById(transactionId);
   const senderName =
     (txRow?.userId ? await resolveKycName(txRow.userId) : null) ?? phoneNumber;
   // Receiver is the mobile money account holder identified by their phone number
@@ -282,9 +290,7 @@ async function processTransaction(
 
       const user = await userModel.findById(txRow.userId);
       if (user?.smsOptOut) {
-        console.log(
-          `[${transactionId}] SMS notifications skipped (User Opted Out)`,
-        );
+        log.info("SMS notifications skipped (User Opted Out)");
         return;
       }
 
@@ -301,6 +307,57 @@ async function processTransaction(
       log.error({ smsErr }, "SMS notification error");
     }
   };
+
+  const failTransaction = async (error: unknown): Promise<never> => {
+    log.error({ error }, "Transaction failed");
+    await transactionModel.updateStatus(
+      transactionId,
+      TransactionStatus.Failed,
+    );
+    await notifyTransactionWebhook(transactionId, "transaction.failed", {
+      transactionModel: transactionModel as any,
+      webhookService,
+    });
+
+    const transaction = await transactionModel.findById(transactionId);
+    if (transaction) {
+      await notificationRouter.routeTransactionNotification(
+        transaction,
+        "failed",
+        getErrorMessage(error),
+      );
+    }
+
+    // Fan-out event
+    await rabbitMQManager.publish(
+      EXCHANGES.TRANSACTIONS,
+      ROUTING_KEYS.TRANSACTION_FAILED,
+      {
+        transactionId,
+        status: "failed",
+        error: getErrorMessage(error),
+      },
+    );
+
+    // If this transaction was created by a subscription, record attempt and schedule retry if configured
+    try {
+      const tx = await transactionModel.findById(transactionId);
+      const subscriptionId = (tx?.metadata && (tx.metadata.subscription_id || tx.metadata.subscriptionId)) || null;
+      if (subscriptionId) {
+        await handleSubscriptionFailure(subscriptionId, transactionId, error, log);
+      }
+    } catch (subErr) {
+      log.error({ subErr }, "Failed to record subscription retry info");
+    }
+
+    // Re-throw so the consumer wrapper can capture to DLQ
+    throw error;
+  };
+
+  // A requeued job can sit in the queue past its SLA; do not attempt it then.
+  if (data.isProviderRequeue && wouldMissDeadline(slaDeadline)) {
+    return failTransaction(new RetryDeadlineExceededError(slaDeadline));
+  }
 
         const stellarResult = await withRetry(
           () => {
@@ -319,7 +376,14 @@ async function processTransaction(
             return stellarService.sendPayment(stellarAddress, amount, senderName, receiverName);
           },
           retryConfig,
-        );
+        ).catch((error: unknown) => {
+          // This call runs outside the try block below, so an SLA breach has to
+          // be recorded here for the transaction to be marked as failed.
+          if (error instanceof RetryDeadlineExceededError) {
+            return failTransaction(error);
+          }
+          throw error;
+        });
 
   // Store Stellar transaction details in metadata
   if (stellarResult.hash) {
@@ -531,6 +595,12 @@ async function processTransaction(
 
       if (requeueCount <= MAX_PROVIDER_REQUEUE_ATTEMPTS) {
         const delayMs = getProviderRequeueDelayMs(provider);
+        if (wouldMissDeadline(slaDeadline, delayMs)) {
+          return failTransaction(
+            new RetryDeadlineExceededError(slaDeadline, error),
+          );
+        }
+
         log.warn(
           { provider, requeueCount, delayMs },
           "Provider unavailable, queuing transaction for later retry",
@@ -550,7 +620,10 @@ async function processTransaction(
         }
 
         setTimeout(() => {
-          addTransactionJob(data, { jobId: transactionId }).catch((err) =>
+          addTransactionJob(
+            { ...data, isProviderRequeue: true },
+            { jobId: transactionId },
+          ).catch((err) =>
             log.error({ err }, "Failed to requeue transaction after provider outage"),
           );
         }, delayMs);
@@ -566,49 +639,7 @@ async function processTransaction(
       );
     }
 
-    log.error({ error }, "Transaction failed");
-    await transactionModel.updateStatus(
-      transactionId,
-      TransactionStatus.Failed,
-    );
-    await notifyTransactionWebhook(transactionId, "transaction.failed", {
-      transactionModel: transactionModel as any,
-      webhookService,
-    });
-
-    const transaction = await transactionModel.findById(transactionId);
-    if (transaction) {
-      await notificationRouter.routeTransactionNotification(
-        transaction,
-        "failed",
-        getErrorMessage(error),
-      );
-    }
-
-    // Fan-out event
-    await rabbitMQManager.publish(
-      EXCHANGES.TRANSACTIONS,
-      ROUTING_KEYS.TRANSACTION_FAILED,
-      {
-        transactionId,
-        status: "failed",
-        error: getErrorMessage(error),
-      },
-    );
-
-    // If this transaction was created by a subscription, record attempt and schedule retry if configured
-    try {
-      const tx = await transactionModel.findById(transactionId);
-      const subscriptionId = (tx?.metadata && (tx.metadata.subscription_id || tx.metadata.subscriptionId)) || null;
-      if (subscriptionId) {
-        await handleSubscriptionFailure(subscriptionId, transactionId, error, log);
-      }
-    } catch (subErr) {
-      log.error({ subErr }, "Failed to record subscription retry info");
-    }
-
-    // Re-throw so the consumer wrapper can capture to DLQ
-    throw error;
+    return failTransaction(error);
   }
 }
 
@@ -635,11 +666,13 @@ if (NATS_QUEUE_ENABLED) {
         await processTransaction(data);
       } catch (err) {
         // processTransaction exhausted all retries — capture to DLQ
+        // Drop the requeue flag so a manual DLQ replay is still attempted.
+        const { isProviderRequeue: _isProviderRequeue, ...jobData } = data;
         await capturePersistentFailure({
           originalJobId: data.transactionId,
           queueName: QUEUES.TRANSACTION_PROCESSING,
           jobName: "process-transaction",
-          jobData: data as unknown as Record<string, unknown>,
+          jobData: jobData as unknown as Record<string, unknown>,
           failureReason: getErrorMessage(err),
           attemptsMade: parseInt(process.env.MAX_RETRY_ATTEMPTS || "3", 10),
         });

@@ -15,6 +15,35 @@ export { getConfig, getConfigValue } from './appConfig';
 export { PROVIDER_LIMITS, getProviderLimitsConfig, MobileMoneyProvider } from './providers';
 export { TRANSACTION_LIMITS, MIN_TRANSACTION_AMOUNT, MAX_TRANSACTION_AMOUNT, KYCLevel } from './limits';
 
+// Environment-aware configuration (dev / staging / production)
+export {
+  getEnvironmentConfig,
+  getEnvironment,
+  isProduction,
+  isStaging,
+  isDevelopment,
+  type Environment,
+  type EnvironmentConfig,
+} from './environments';
+
+// Feature flags for gradual rollouts and kill switches
+export {
+  featureFlags,
+  FeatureFlagService,
+  type FeatureFlagContext,
+  type FeatureFlagDefinition,
+} from './featureFlags';
+
+// Runtime credential loading (secret manager / IAM auth)
+export {
+  loadDatabaseCredentials,
+  getDatabaseConfig,
+  type DatabaseCredentials,
+} from './credentials';
+
+// Startup environment variable validation
+export { validateEnvironment, assertValidEnvironment } from './envValidation';
+
 // Helper functions for commonly accessed config values
 export function getProviderLimit(provider: string): { minAmount: number; maxAmount: number } | null {
   return PROVIDER_LIMITS[provider] || null;

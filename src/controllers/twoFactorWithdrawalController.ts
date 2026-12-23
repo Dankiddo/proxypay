@@ -146,6 +146,15 @@ export const updateMandatory2FAWithdrawals = async (
         },
       );
     }
+    if (error.message?.includes("cannot be disabled")) {
+      throw createError(
+        ERROR_CODES.FORBIDDEN,
+        error.message,
+        {
+          error: "2FA is required for all withdrawals",
+        },
+      );
+    }
     throw createError(ERROR_CODES.INTERNAL_ERROR, "Internal server error", {
       error: "Internal server error",
     });

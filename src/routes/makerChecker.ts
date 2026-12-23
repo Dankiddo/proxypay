@@ -1,4 +1,6 @@
 import { Router, Request, Response, NextFunction } from "express";
+import { z } from "zod";
+import { validateRequest } from "../middleware/validation";
 
 const router = Router();
 
@@ -54,6 +56,24 @@ const HIGH_RISK_ACTIONS = [
   "unlock_user",
 ] as const;
 
+// ─── Request body schemas ─────────────────────────────────────────────────────
+
+const noteField = z.string().max(5_000).optional();
+
+const SubmitActionSchema = z.object({
+  action_type: z.enum(HIGH_RISK_ACTIONS),
+  // Payload must be a plain JSON object — never an array, string or null.
+  payload: z.record(z.string(), z.unknown()),
+  maker_note: noteField,
+});
+
+const BulkCheckerSchema = z.object({
+  actionIds: z.array(z.string().max(255)).max(1_000),
+  checker_note: noteField,
+});
+
+const CheckerNoteSchema = z.object({ checker_note: noteField });
+
 const isAdminRole = (role?: string) =>
   role === "admin" || role === "super-admin";
 
@@ -88,6 +108,7 @@ const generateId = () =>
 router.post(
   "/actions",
   requireAdmin,
+  validateRequest(SubmitActionSchema),
   (req: Request, res: Response) => {
     const maker = (req as AuthRequest).user!;
     const { action_type, payload, maker_note } = req.body;
@@ -135,6 +156,7 @@ router.post(
 router.post(
   "/actions/bulk/approve",
   requireAdmin,
+  validateRequest(BulkCheckerSchema),
   (req: Request, res: Response) => {
     const checker = (req as AuthRequest).user!;
     const { checker_note } = req.body;
@@ -221,6 +243,7 @@ router.post(
 router.post(
   "/actions/bulk/reject",
   requireAdmin,
+  validateRequest(BulkCheckerSchema),
   (req: Request, res: Response) => {
     const checker = (req as AuthRequest).user!;
     const { checker_note } = req.body;
@@ -339,6 +362,7 @@ router.get(
 router.post(
   "/actions/:id/approve",
   requireAdmin,
+  validateRequest(CheckerNoteSchema),
   (req: Request, res: Response) => {
     const checker = (req as AuthRequest).user!;
     const { checker_note } = req.body;
@@ -392,6 +416,7 @@ router.post(
 router.post(
   "/actions/:id/reject",
   requireAdmin,
+  validateRequest(CheckerNoteSchema),
   (req: Request, res: Response) => {
     const checker = (req as AuthRequest).user!;
     const { checker_note } = req.body;
